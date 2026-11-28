@@ -7,7 +7,7 @@
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-141518?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-FA2D48?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
-[![Release](https://img.shields.io/badge/Release-v2.2.1-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.2.2-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-6E737D?style=flat-square)](LICENSE)
 
 [立即下载 APK](https://github.com/icebin724/LuminaMusic/releases/latest) · [界面预览](#-界面预览) · [核心特性](#-核心特性) · [本地构建](#-本地编译构建)
@@ -86,19 +86,19 @@
   - **主音源选择**：支持在「网易云音乐」与「洛雪多源聚合」间自由切换；
   - **主页推荐曲库**：未登录网易云时默认采用免登录「QQ 音乐曲库」，登录网易云后可在 QQ / 网易云之间自由切换。
 - **内置 Rhino JS 沙箱**：完整兼容 `Huibq/keep-alive` REST 协议及第三方洛雪音乐自定义音源 `.js` 脚本（`globalThis.lx`），支持在线导入、节点健康检测与防封 IP 保护策略。
-- **极速切歌与智能容灾**：失效节点自动熔断 10 分钟 0ms 跳过；自动识别 30s VIP 试听片段并触发多源并发竞速解锁；起播后静默预加载下一首音频直链与双语歌词。
+- **极速切歌与后台/锁屏防断流**：失效节点自动熔断 10 分钟 0ms 跳过；自动识别 30s VIP 试听片段并触发多源并发竞速解锁；开启 `WAKE_MODE_NETWORK` 唤醒锁与 3 分钟音频大缓冲池，后台/锁屏遇链接过期或网络波动自动原位刷新续播；起播后静默预加载下一首音频直链与双语歌词。
 
 ### 🎧 沉浸播放与曲库管理
 - **Media3 后台播放**：基于 `ExoPlayer` + `MediaSessionService`，完整支持后台播放、锁屏与通知栏播控。
 - **全屏双语同步歌词**：点击封面或歌词区进入全屏滚动双语歌词，支持点击歌词精准跳转、双语译文开关、字号切换与上下羽化渐隐。
 - **0–120 分钟滑动标尺定时关闭**：播放页底部集成闹钟定时关闭，支持横向拖动/点按设定 0–120 分钟、实时倒计时显示与「播完整首歌再停止」。
-- **动态歌单刷新 & 批量管理**：首页「一首就心动」与「潮流私藏歌单」支持真实网络换新；收藏的每日推荐与榜单打开时自动联网更新最新一期；歌单与播放队列均支持多选批量加歌单 / 删除；「我的」页面支持从本地相册自定义头像。
+- **完整大歌单加载 & 实时热搜**：支持网易云与 QQ 超过 100 首乃至上千首大歌单全量分批加载；搜索页「热门探索」自动同步实时热搜词并支持一键刷新；首页与个人页返回精准保持原滚动位置；歌单与播放队列均支持多选批量管理，「我的」页面支持本地相册自定义头像。
 
 ---
 
 ## 📦 下载与安装
 
-前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.2.1.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
+前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.2.2.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
 
 > 首次安装未知来源应用时，请在系统提示中允许安装。后续同签名版本可直接覆盖更新，保留本地配置与歌单数据。
 

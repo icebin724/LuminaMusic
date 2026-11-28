@@ -433,6 +433,20 @@ class MusicRepository(
 
     // ===================================== SEARCH, PLAYLIST DETAIL & LYRICS =====================================
 
+    suspend fun fetchLiveHotKeywords(limit: Int = 16): List<String> = withContext(Dispatchers.IO) {
+        val wyHot = runCatching { neteaseClient.fetchHotSearchKeywords(limit) }.getOrDefault(emptyList())
+        if (wyHot.isNotEmpty()) return@withContext wyHot
+
+        // Last-resort live fallback: derive fresh hot song titles from QQ live surge/new charts
+        runCatching {
+            fetchQqTopListDetail(62, "", limit, 0)
+                .map { cleanTrackTitle(it.title) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(limit)
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun searchTracks(
         query: String,
         platformFilter: MusicPlatform? = null,
@@ -503,9 +517,9 @@ class MusicRepository(
             playlist.id == "qq_featured_jpop" ->
                 runCatching { fetchQqTopListDetail(17, "", 20, 0) }.getOrDefault(emptyList())
             playlist.platform == MusicPlatform.WY ->
-                runCatching { neteaseClient.fetchPlaylistTracks(playlist.id, 100) }.getOrDefault(emptyList())
+                runCatching { neteaseClient.fetchPlaylistTracks(playlist.id, Int.MAX_VALUE) }.getOrDefault(emptyList())
             playlist.topId > 0 ->
-                runCatching { fetchQqTopListDetail(playlist.topId, "", 60, 0) }.getOrDefault(emptyList())
+                runCatching { fetchQqTopListDetail(playlist.topId, "", 200, 0) }.getOrDefault(emptyList())
             playlist.platform == MusicPlatform.TX ->
                 runCatching { fetchQqPlaylistDetail(playlist.id) }.getOrDefault(emptyList())
             playlist.platform == MusicPlatform.KW ->
@@ -611,20 +625,40 @@ class MusicRepository(
         }
     }
 
+    fun invalidateStreamCache(trackId: String) {
+        val prefix = "$trackId:"
+        streamCache.keys.filter { it.startsWith(prefix) }.forEach { streamCache.remove(it) }
+    }
+
     suspend fun resolvePlayableUrl(
         track: MusicTrack,
         sourceMode: ActiveSourceMode,
         config: LxSourceConfig,
         quality: AudioQuality = config.preferredQuality,
+        forceFresh: Boolean = false,
+        preferBackup: Boolean = false,
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
         val cacheKey = "${track.id}:${sourceMode.name}:${quality.lxKey}:${neteaseClient.hasLogin()}"
-        streamCache[cacheKey]?.let { cached ->
-            if (System.currentTimeMillis() - cached.cachedAt < CACHE_TTL_MS) {
-                return@withContext Result.success(cached.stream)
+        if (forceFresh) {
+            invalidateStreamCache(track.id)
+        } else {
+            streamCache[cacheKey]?.let { cached ->
+                if (System.currentTimeMillis() - cached.cachedAt < CACHE_TTL_MS) {
+                    return@withContext Result.success(cached.stream)
+                }
             }
         }
 
         var primaryFailureReason: String? = null
+
+        // When recovering from a dropped primary stream, race backup mirrors first for instant failover!
+        if (preferBackup) {
+            val raced = raceBackupSources(track, quality)
+            if (raced != null) {
+                streamCache[cacheKey] = CachedStream(raced, System.currentTimeMillis())
+                return@withContext Result.success(raced)
+            }
+        }
 
         // STEP 1: Official NetEase Direct Fast Path (~150-300ms, ZERO stall!)
         if (sourceMode == ActiveSourceMode.NETEASE || (track.platform == MusicPlatform.WY && neteaseClient.hasLogin())) {
@@ -1039,31 +1073,49 @@ class MusicRepository(
 
     /**
      * Uses QQ Music's modern `music.srfDissInfo.aiDissInfo` (`uniform_get_Dissinfo`) RPC endpoint
-     * which reliably returns full songlists for every playlist (fixing v1.0.0's empty playlists!).
+     * with automatic pagination so playlists with >100 songs load completely.
      */
     private fun fetchQqPlaylistDetail(dissId: String): List<MusicTrack> {
         val idLong = dissId.toLongOrNull() ?: return emptyList()
-        val bodyJson = """
-            {"req_0":{"module":"music.srfDissInfo.aiDissInfo","method":"uniform_get_Dissinfo","param":{"disstid":$idLong,"enc_host_uin":"","tag":1,"userinfo":1,"song_begin":0,"song_num":80}}}
-        """.trimIndent()
-        val req = Request.Builder()
-            .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-            .header("Referer", "https://y.qq.com/")
-            .header("Cookie", "uin=")
-            .header("User-Agent", CHROME_UA)
-            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        val allTracks = mutableListOf<MusicTrack>()
+        val pageSize = 500
+        var begin = 0
+        var totalExpected = Int.MAX_VALUE
 
-        val modernTracks = runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                val songs = json.parseToJsonElement(raw).jsonObject["req_0"]?.jsonObject
-                    ?.get("data")?.jsonObject?.get("songlist") as? JsonArray
-                songs?.mapNotNull { parseQqSongObject(it.jsonObject) }.orEmpty()
-            }
-        }.getOrDefault(emptyList())
+        while (begin < totalExpected && begin < 2000) {
+            val bodyJson = """
+                {"req_0":{"module":"music.srfDissInfo.aiDissInfo","method":"uniform_get_Dissinfo","param":{"disstid":$idLong,"enc_host_uin":"","tag":1,"userinfo":1,"song_begin":$begin,"song_num":$pageSize}}}
+            """.trimIndent()
+            val req = Request.Builder()
+                .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .header("Referer", "https://y.qq.com/")
+                .header("Cookie", "uin=")
+                .header("User-Agent", CHROME_UA)
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
 
-        if (modernTracks.isNotEmpty()) return modernTracks
+            val pageResult = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val dataObj = json.parseToJsonElement(raw).jsonObject["req_0"]?.jsonObject
+                        ?.get("data")?.jsonObject ?: return@use (0 to emptyList<MusicTrack>())
+                    val total = dataObj["total_song_num"]?.jsonPrimitive?.intOrNull ?: 0
+                    val songs = (dataObj["songlist"] as? JsonArray)
+                        ?.mapNotNull { parseQqSongObject(it.jsonObject) }
+                        .orEmpty()
+                    total to songs
+                }
+            }.getOrDefault(0 to emptyList())
+
+            val (total, batch) = pageResult
+            if (batch.isEmpty()) break
+            allTracks.addAll(batch)
+            if (total > 0) totalExpected = total
+            if (batch.size < pageSize) break
+            begin += batch.size
+        }
+
+        if (allTracks.isNotEmpty()) return allTracks.distinctBy { it.id }
 
         // Legacy fallback if needed
         val fallbackUrl = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +

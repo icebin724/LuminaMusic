@@ -71,6 +71,11 @@ class PlayerController(
     private var prefetchJob: Job? = null
     private var tickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var recoveryJob: Job? = null
+
+    private var userPaused: Boolean = false
+    private var currentTrackRecoveryCount: Int = 0
+    private var consecutiveTrackFailures: Int = 0
 
     init {
         scope.launch {
@@ -98,6 +103,9 @@ class PlayerController(
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         _state.update { it.copy(isPlaying = isPlaying) }
                         if (isPlaying) {
+                            userPaused = false
+                            currentTrackRecoveryCount = 0
+                            consecutiveTrackFailures = 0
                             scheduleNextTrackPrefetch()
                         }
                     }
@@ -112,21 +120,97 @@ class PlayerController(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                isBuffering = false,
-                                statusBanner = "音频流中断，已自动暂停以保护音源",
-                            )
-                        }
-                        if (!latestLxConfig.pauseOnError) {
-                            scope.launch {
-                                delay(1000)
-                                skipNext(userInitiated = false)
-                            }
-                        }
+                        if (userPaused) return
+                        val track = _state.value.currentTrack ?: return
+                        val resumePos = maxOf(
+                            controller.currentPosition.coerceAtLeast(0L),
+                            _state.value.positionMs.coerceAtLeast(0L),
+                        )
+                        handleStreamInterrupted(track, resumePos)
                     }
                 })
+            }
+        }
+    }
+
+    private fun handleStreamInterrupted(track: MusicTrack, resumePosMs: Long) {
+        if (userPaused) return
+        recoveryJob?.cancel()
+        resolveJob?.cancel()
+
+        // If user explicitly disabled auto-recovery in Settings, respect that preference cleanly
+        if (!latestLxConfig.autoRecoverPlayback) {
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    statusBanner = "网络波动导致音频中断，轻触播放键重试",
+                )
+            }
+            return
+        }
+
+        val attempt = ++currentTrackRecoveryCount
+        if (attempt <= 2) {
+            // Seamless in-place recovery: invalidate stale/expired CDN URL, fetch fresh stream, resume at exact position!
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = true,
+                    statusBanner = null,
+                )
+            }
+            recoveryJob = scope.launch {
+                repository.invalidateStreamCache(track.id)
+                delay(if (attempt == 1) 600L else 1_600L)
+                if (userPaused || _state.value.currentTrack?.id != track.id) return@launch
+
+                val quality = latestLxConfig.preferredQuality
+                val res = repository.resolvePlayableUrl(
+                    track = track,
+                    sourceMode = latestSourceMode,
+                    config = latestLxConfig,
+                    quality = quality,
+                    forceFresh = true,
+                    preferBackup = attempt >= 2,
+                )
+                if (userPaused || _state.value.currentTrack?.id != track.id) return@launch
+
+                res.onSuccess { stream ->
+                    _state.update {
+                        it.copy(
+                            activeSourceLabel = stream.sourceLabel,
+                            activeQualityBadge = stream.qualityLabel,
+                            statusBanner = null,
+                        )
+                    }
+                    playResolvedStream(track, stream.url, startPositionMs = resumePosMs)
+                }.onFailure {
+                    // Escalate to next attempt or auto-skip so background playback never silently dies
+                    handleStreamInterrupted(track, resumePosMs)
+                }
+            }
+        } else {
+            // Both in-place retries failed on this song: smoothly advance to next track (capped to avoid infinite offline loop)
+            consecutiveTrackFailures++
+            val queueSize = _state.value.queue.size
+            val maxConsecutive = minOf(queueSize.coerceAtLeast(1), 5)
+            if (queueSize > 1 && consecutiveTrackFailures < maxConsecutive) {
+                _state.update { it.copy(isPlaying = false, isBuffering = true, statusBanner = null) }
+                recoveryJob = scope.launch {
+                    delay(700L)
+                    if (!userPaused) {
+                        skipNext(userInitiated = false)
+                    }
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        statusBanner = "网络连接不稳定，恢复网络后轻触继续播放",
+                    )
+                }
             }
         }
     }
@@ -150,11 +234,19 @@ class PlayerController(
         track: MusicTrack,
         newQueue: List<MusicTrack>? = null,
         overrideQuality: AudioQuality? = null,
+        userInitiated: Boolean = true,
+        startPositionMs: Long = 0L,
     ) {
         // Cancel previous jobs and halt previous track IMMEDIATELY for snappy zero-lag transitions
         resolveJob?.cancel()
         lyricJob?.cancel()
         prefetchJob?.cancel()
+        recoveryJob?.cancel()
+        userPaused = false
+        currentTrackRecoveryCount = 0
+        if (userInitiated) {
+            consecutiveTrackFailures = 0
+        }
         mediaController?.let { ctrl ->
             if (ctrl.isPlaying) ctrl.pause()
         }
@@ -173,7 +265,7 @@ class PlayerController(
                 currentIndex = idx,
                 isPlaying = false,
                 isBuffering = true,
-                positionMs = 0L,
+                positionMs = startPositionMs,
                 durationMs = track.durationMs,
                 activeQualityBadge = (overrideQuality ?: latestLxConfig.preferredQuality).badge,
                 statusBanner = null,
@@ -193,8 +285,21 @@ class PlayerController(
 
         resolveJob = scope.launch {
             val quality = overrideQuality ?: latestLxConfig.preferredQuality
-            val result = repository.resolvePlayableUrl(track, latestSourceMode, latestLxConfig, quality)
-            if (_state.value.currentTrack?.id != track.id) return@launch
+            var result = repository.resolvePlayableUrl(track, latestSourceMode, latestLxConfig, quality)
+            if (result.isFailure && !userPaused && _state.value.currentTrack?.id == track.id && latestLxConfig.autoRecoverPlayback) {
+                delay(900L)
+                if (!userPaused && _state.value.currentTrack?.id == track.id) {
+                    result = repository.resolvePlayableUrl(
+                        track = track,
+                        sourceMode = latestSourceMode,
+                        config = latestLxConfig,
+                        quality = quality,
+                        forceFresh = true,
+                        preferBackup = true,
+                    )
+                }
+            }
+            if (userPaused || _state.value.currentTrack?.id != track.id) return@launch
 
             result.onSuccess { stream ->
                 _state.update {
@@ -204,14 +309,24 @@ class PlayerController(
                         statusBanner = null,
                     )
                 }
-                playResolvedStream(track, stream.url)
+                playResolvedStream(track, stream.url, startPositionMs = startPositionMs)
             }.onFailure { err ->
-                _state.update {
-                    it.copy(
-                        isPlaying = false,
-                        isBuffering = false,
-                        statusBanner = err.message ?: "无法获取音频链接，已暂停播放",
-                    )
+                consecutiveTrackFailures++
+                val qSize = _state.value.queue.size
+                val maxConsecutive = minOf(qSize.coerceAtLeast(1), 5)
+                if (!userInitiated && latestLxConfig.autoRecoverPlayback && qSize > 1 && consecutiveTrackFailures < maxConsecutive) {
+                    delay(700L)
+                    if (!userPaused) {
+                        skipNext(userInitiated = false)
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            isBuffering = false,
+                            statusBanner = err.message ?: "暂时无法获取该曲目音频流",
+                        )
+                    }
                 }
             }
         }
@@ -232,11 +347,14 @@ class PlayerController(
         }
     }
 
-    private fun playResolvedStream(track: MusicTrack, url: String) {
+    private fun playResolvedStream(track: MusicTrack, url: String, startPositionMs: Long = 0L) {
+        if (userPaused) return
         val ctrl = mediaController ?: run {
             scope.launch {
                 delay(300)
-                mediaController?.let { playResolvedStream(track, url) }
+                if (!userPaused && _state.value.currentTrack?.id == track.id) {
+                    mediaController?.let { playResolvedStream(track, url, startPositionMs) }
+                }
             }
             return
         }
@@ -257,7 +375,11 @@ class PlayerController(
             .setMediaMetadata(metadata)
             .build()
 
-        ctrl.setMediaItem(mediaItem)
+        if (startPositionMs > 0L) {
+            ctrl.setMediaItem(mediaItem, startPositionMs)
+        } else {
+            ctrl.setMediaItem(mediaItem)
+        }
         ctrl.prepare()
         ctrl.play()
     }
@@ -266,14 +388,17 @@ class PlayerController(
         val ctrl = mediaController
         val track = _state.value.currentTrack ?: return
         if (ctrl == null) {
-            playTrack(track)
+            playTrack(track, startPositionMs = _state.value.positionMs)
             return
         }
         if (ctrl.isPlaying) {
+            userPaused = true
+            recoveryJob?.cancel()
             ctrl.pause()
         } else {
+            userPaused = false
             if (ctrl.playbackState == Player.STATE_IDLE || ctrl.playbackState == Player.STATE_ENDED) {
-                playTrack(track)
+                playTrack(track, startPositionMs = _state.value.positionMs.takeIf { it > 1_000L } ?: 0L)
             } else {
                 ctrl.play()
             }
@@ -298,7 +423,7 @@ class PlayerController(
             }
             else -> (st.currentIndex + 1) % st.queue.size
         }
-        playTrack(st.queue[nextIndex], st.queue)
+        playTrack(st.queue[nextIndex], st.queue, userInitiated = userInitiated)
     }
 
     fun skipPrevious() {
@@ -309,7 +434,7 @@ class PlayerController(
             return
         }
         val prevIndex = if (st.currentIndex <= 0) st.queue.lastIndex else st.currentIndex - 1
-        playTrack(st.queue[prevIndex], st.queue)
+        playTrack(st.queue[prevIndex], st.queue, userInitiated = true)
     }
 
     fun cyclePlayMode() {
@@ -322,15 +447,7 @@ class PlayerController(
         }
         val current = _state.value.currentTrack ?: return
         val resumePos = _state.value.positionMs
-        playTrack(current, _state.value.queue, overrideQuality = quality)
-        if (resumePos > 2_000L) {
-            scope.launch {
-                delay(1200)
-                if (_state.value.currentTrack?.id == current.id) {
-                    seekTo(resumePos)
-                }
-            }
-        }
+        playTrack(current, _state.value.queue, overrideQuality = quality, startPositionMs = resumePos)
     }
 
     fun removeFromQueue(index: Int) {
@@ -450,8 +567,10 @@ class PlayerController(
     }
 
     private fun triggerSleepStop() {
+        userPaused = true
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        recoveryJob?.cancel()
         mediaController?.pause()
         _state.update {
             it.copy(

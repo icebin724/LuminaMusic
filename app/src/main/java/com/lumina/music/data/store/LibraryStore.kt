@@ -262,7 +262,7 @@ class LibraryStore(
                         pl.coverUrl.ifBlank { tracks.firstOrNull()?.coverUrl.orEmpty() }
                     }
                     pl.copy(
-                        tracks = tracks,
+                        tracks = tracks.take(120),
                         trackCount = tracks.size,
                         coverUrl = nextCover,
                     )

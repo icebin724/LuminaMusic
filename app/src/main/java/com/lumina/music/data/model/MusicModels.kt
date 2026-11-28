@@ -163,7 +163,8 @@ data class LxSourceConfig(
     val customScriptContent: String = "",
     val enableLxPrimary: Boolean = true,
     val enableSmartBackup: Boolean = true,
-    val pauseOnError: Boolean = true,
+    val pauseOnError: Boolean = false,
+    val autoRecoverPlayback: Boolean = true,
     val preferredQuality: AudioQuality = AudioQuality.HIGH_320K,
 ) {
     companion object {

@@ -11,6 +11,9 @@ import com.lumina.music.data.model.ResolvedStream
 import com.lumina.music.data.model.SongComment
 import com.lumina.music.data.model.SongCommentsPage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -479,15 +482,16 @@ class NeteaseOfficialClient(
     }
 
     /**
-     * Loads full tracks of ANY NetEase playlist/toplist via `/api/v6/playlist/detail`,
-     * and automatically hydrates missing tracks from `trackIds` via `/api/v3/song/detail`
-     * so anonymous & logged-in playlists alike ALWAYS return full song lists!
+     * Loads tracks of ANY NetEase playlist/toplist via `/api/v6/playlist/detail`,
+     * and hydrates ALL missing tracks from `trackIds` via batched POST `/api/v3/song/detail`
+     * so large playlists (e.g. 200 / 600 / 1000+ songs) ALWAYS load in full and in exact order!
      */
-    suspend fun fetchPlaylistTracks(playlistId: String, maxTracks: Int = 80): List<MusicTrack> =
+    suspend fun fetchPlaylistTracks(playlistId: String, maxTracks: Int = Int.MAX_VALUE): List<MusicTrack> =
         withContext(Dispatchers.IO) {
+            val requestN = if (maxTracks == Int.MAX_VALUE) 1000 else maxTracks.coerceIn(1, 1000)
             val form = FormBody.Builder(StandardCharsets.UTF_8)
                 .add("id", playlistId)
-                .add("n", maxTracks.toString())
+                .add("n", requestN.toString())
                 .add("s", "0")
                 .build()
             val req = Request.Builder()
@@ -506,38 +510,70 @@ class NeteaseOfficialClient(
                 ?.mapNotNull { parseNeteaseSong(it.jsonObject) }
                 .orEmpty()
 
-            val trackIds = (plObj["trackIds"] as? JsonArray)
+            val allTrackIds = (plObj["trackIds"] as? JsonArray)
                 ?.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.longOrNull }
-                ?.take(maxTracks)
                 .orEmpty()
+            val targetIds = if (maxTracks < Int.MAX_VALUE) allTrackIds.take(maxTracks) else allTrackIds
 
-            // If v6 already returned plenty of tracks, return immediately!
-            if (directTracks.size >= trackIds.size || trackIds.isEmpty() || directTracks.size >= 30) {
-                return@withContext directTracks
+            if (targetIds.isEmpty()) {
+                return@withContext if (maxTracks < Int.MAX_VALUE) directTracks.take(maxTracks) else directTracks
             }
 
-            // Hydrate missing IDs via /api/v3/song/detail in one batch call
-            val hydrated = runCatching { fetchSongsByIds(trackIds) }.getOrDefault(emptyList())
-            if (hydrated.size > directTracks.size) hydrated else directTracks
+            val trackById = LinkedHashMap<Long, MusicTrack>(targetIds.size)
+            directTracks.forEach { t ->
+                t.songId.toLongOrNull()?.let { id -> trackById[id] = t }
+            }
+
+            val missingIds = targetIds.filterNot { it in trackById }
+            if (missingIds.isNotEmpty()) {
+                val hydrated = runCatching { fetchSongsByIds(missingIds) }.getOrDefault(emptyList())
+                hydrated.forEach { t ->
+                    t.songId.toLongOrNull()?.let { id -> trackById[id] = t }
+                }
+            }
+
+            val ordered = targetIds.mapNotNull { trackById[it] }
+            if (ordered.size >= directTracks.size) ordered else directTracks
         }
 
     suspend fun fetchSongsByIds(ids: List<Long>): List<MusicTrack> = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext emptyList()
-        val cParam = ids.take(100).joinToString(",", "[", "]") { """{"id":$it}""" }
-        val encodedC = URLEncoder.encode(cParam, "UTF-8")
+        val batches = ids.distinct().chunked(250)
+        val collected = mutableListOf<MusicTrack>()
+
+        // Fetch up to 4 batches concurrently via POST form body (avoids GET URL length limits!)
+        for (wave in batches.chunked(4)) {
+            val waveResults = coroutineScope {
+                wave.map { batch ->
+                    async {
+                        runCatching { fetchSongsByIdsBatch(batch) }.getOrDefault(emptyList())
+                    }
+                }.awaitAll()
+            }
+            waveResults.forEach { collected.addAll(it) }
+        }
+        collected
+    }
+
+    private fun fetchSongsByIdsBatch(batch: List<Long>): List<MusicTrack> {
+        if (batch.isEmpty()) return emptyList()
+        val cParam = batch.joinToString(",", "[", "]") { """{"id":$it}""" }
+        val form = FormBody.Builder(StandardCharsets.UTF_8)
+            .add("c", cParam)
+            .build()
         val req = Request.Builder()
-            .url("https://music.163.com/api/v3/song/detail?c=$encodedC")
+            .url("https://music.163.com/api/v3/song/detail")
             .header("Referer", "https://music.163.com/")
             .header("User-Agent", DESKTOP_UA)
             .header("Cookie", buildCookieHeader(includeAuth = hasLogin()))
-            .get()
+            .post(form)
             .build()
 
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val songs = json.parseToJsonElement(raw).jsonObject["songs"] as? JsonArray
-                ?: return@withContext emptyList()
-            songs.mapNotNull { parseNeteaseSong(it.jsonObject) }
+                ?: return emptyList()
+            return songs.mapNotNull { parseNeteaseSong(it.jsonObject) }
         }
     }
 
@@ -556,6 +592,44 @@ class NeteaseOfficialClient(
             )
             json.parseToJsonElement(raw).jsonObject["code"]?.jsonPrimitive?.intOrNull == 200
         }.getOrDefault(false)
+    }
+
+    suspend fun fetchHotSearchKeywords(limit: Int = 16): List<String> = withContext(Dispatchers.IO) {
+        // Primary: real-time trending hot search list (/api/hotsearchlist/get)
+        val primary = runCatching {
+            val req = Request.Builder()
+                .url("https://music.163.com/api/hotsearchlist/get")
+                .header("Referer", "https://music.163.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .post(FormBody.Builder(StandardCharsets.UTF_8).build())
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val arr = json.parseToJsonElement(raw).jsonObject["data"] as? JsonArray ?: return@use emptyList()
+                arr.mapNotNull { it.jsonObject.str("searchWord").trim().takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(limit)
+            }
+        }.getOrDefault(emptyList())
+        if (primary.isNotEmpty()) return@withContext primary
+
+        // Fallback: /api/search/hot?type=1111
+        runCatching {
+            val req = Request.Builder()
+                .url("https://music.163.com/api/search/hot?type=1111")
+                .header("Referer", "https://music.163.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val arr = json.parseToJsonElement(raw).jsonObject["result"]?.jsonObject
+                    ?.get("hots") as? JsonArray ?: return@use emptyList()
+                arr.mapNotNull { it.jsonObject.str("first").trim().takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(limit)
+            }
+        }.getOrDefault(emptyList())
     }
 
     suspend fun fetchLyrics(songId: String): List<LyricLine> = withContext(Dispatchers.IO) {

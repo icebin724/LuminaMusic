@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,7 +40,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,10 +79,12 @@ fun MineScreen(
     onDeleteUserPlaylist: (String) -> Unit,
     onRequestEditProfile: () -> Unit,
     onRequestPickAvatar: () -> Unit,
+    selectedPlaylistTab: Int = 0,
+    onSelectPlaylistTab: (Int) -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalLuminaColors.current
-    var selectedPlaylistTab by remember { mutableIntStateOf(0) } // 0 = 自建歌单, 1 = 收藏歌单
     var manageMode by remember { mutableStateOf(false) }
 
     val account = library.neteaseAccount
@@ -118,6 +121,7 @@ fun MineScreen(
     val recentCover = library.recentTracks.firstOrNull()?.coverUrl.orEmpty()
 
     LazyColumn(
+        state = listState,
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvas),
@@ -387,7 +391,7 @@ fun MineScreen(
                         fontWeight = if (selectedPlaylistTab == 0) FontWeight.Bold else FontWeight.Medium,
                         color = if (selectedPlaylistTab == 0) colors.inkPrimary else colors.inkSecondary,
                         modifier = Modifier.liquidSpringClick {
-                            selectedPlaylistTab = 0
+                            onSelectPlaylistTab(0)
                             manageMode = false
                         },
                     )
@@ -397,7 +401,7 @@ fun MineScreen(
                         fontWeight = if (selectedPlaylistTab == 1) FontWeight.Bold else FontWeight.Medium,
                         color = if (selectedPlaylistTab == 1) colors.inkPrimary else colors.inkSecondary,
                         modifier = Modifier.liquidSpringClick {
-                            selectedPlaylistTab = 1
+                            onSelectPlaylistTab(1)
                             manageMode = false
                         },
                     )

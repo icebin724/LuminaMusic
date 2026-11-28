@@ -171,4 +171,16 @@ class LuminaUnitTest {
         assertEquals("120:00", formatSleepCountdown(120 * 60_000L))
         assertEquals("120:00", formatSleepCountdown(180 * 60_000L))
     }
+
+    @Test
+    fun neteasePlaylist_hydratesMoreThan100TracksInFull() = runBlocking {
+        val client = NeteaseOfficialClient(httpClient, json)
+        // NetEase Hot Songs chart (3778678) has 200 tracks; ensure full hydration exceeds old 100-track cap
+        val fullTracks = client.fetchPlaylistTracks("3778678", Int.MAX_VALUE)
+        assertTrue("Expected > 100 tracks from NetEase 3778678, got ${fullTracks.size}", fullTracks.size > 100)
+
+        // Verify live trending hot search keywords return fresh network terms
+        val hotKeywords = client.fetchHotSearchKeywords(16)
+        assertTrue("Expected >= 10 live hot search keywords, got ${hotKeywords.size}", hotKeywords.size >= 10)
+    }
 }

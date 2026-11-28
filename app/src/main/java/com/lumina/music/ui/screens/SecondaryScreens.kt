@@ -97,17 +97,15 @@ import com.lumina.music.ui.theme.LocalLuminaColors
 
 // ===================================== SEARCH SCREEN =====================================
 
-private val HOT_KEYWORDS = listOf(
-    "yama 春を告げる",
-    "ヨルシカ",
-    "YOASOBI",
+private val FALLBACK_HOT_KEYWORDS = listOf(
     "周杰伦",
     "陈奕迅",
     "林俊杰",
-    "米津玄師",
+    "邓紫棋",
+    "薛之谦",
     "陶喆",
-    "Aimer",
-    "藤井風",
+    "YOASOBI",
+    "米津玄師",
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -123,6 +121,7 @@ fun SearchScreen(
     onSubmit: (String?) -> Unit,
     onPlatformSelect: (MusicPlatform?) -> Unit,
     onClearHistory: () -> Unit,
+    onRefreshHotKeywords: () -> Unit,
     onPlayTrack: (MusicTrack, List<MusicTrack>) -> Unit,
     onToggleFavorite: (MusicTrack) -> Unit,
     onOpenPlaylistPicker: (MusicTrack) -> Unit,
@@ -327,24 +326,78 @@ fun SearchScreen(
 
                 item {
                     Column {
-                        Text(
-                            text = "热门探索",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = colors.inkPrimary,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "热门探索",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.inkPrimary,
+                                )
+                                Text(
+                                    text = "实时热搜",
+                                    fontSize = 11.5.sp,
+                                    color = colors.inkTertiary,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfacePure)
+                                    .liquidSpringClick(
+                                        pressedScale = 0.88f,
+                                        enabled = !state.isLoadingHotKeywords,
+                                        onClick = onRefreshHotKeywords,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (state.isLoadingHotKeywords) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "刷新实时热搜",
+                                        tint = colors.inkSecondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(10.dp))
+                        val displayedHot = state.hotKeywords.ifEmpty { FALLBACK_HOT_KEYWORDS }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            HOT_KEYWORDS.forEach { term ->
-                                Box(
+                            displayedHot.forEachIndexed { idx, term ->
+                                Row(
                                     modifier = Modifier
                                         .luminaCardSurface(shape = RoundedCornerShape(16.dp), elevation = 3.dp)
                                         .liquidSpringClick { onSubmit(term) }
-                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        .padding(horizontal = 13.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
+                                    if (state.hotKeywords.isNotEmpty() && idx < 3) {
+                                        Text(
+                                            text = "${idx + 1}",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.accent,
+                                        )
+                                    }
                                     Text(
                                         text = term,
                                         fontSize = 13.sp,
@@ -1245,9 +1298,9 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
                 SettingsToggleRow(
-                    title = "播放失败时暂停（防封 IP）",
-                    subtitle = "遵循 Huibq/keep-alive 规范，防止异常连切触发风控",
-                    checked = config.pauseOnError,
+                    title = "断流自动重连与续播",
+                    subtitle = "后台或锁屏遇网络波动、链接过期时自动刷新续播，不擅自暂停",
+                    checked = config.autoRecoverPlayback,
                     onCheckedChange = onTogglePauseOnError,
                 )
             }

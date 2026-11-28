@@ -69,6 +69,8 @@ data class SearchUiState(
     val results: List<MusicTrack> = emptyList(),
     val isSearching: Boolean = false,
     val hasSearched: Boolean = false,
+    val hotKeywords: List<String> = emptyList(),
+    val isLoadingHotKeywords: Boolean = false,
 )
 
 data class NeteaseQrUiState(
@@ -165,6 +167,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     private var searchJob: Job? = null
     private var qrPollJob: Job? = null
+    private var lastHotKeywordsFetchedAtMs: Long = 0L
     private val seenQuickPickIds = LinkedHashSet<String>()
 
     init {
@@ -492,7 +495,29 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openFullLyrics() { _showFullLyrics.value = true }
     fun closeFullLyrics() { _showFullLyrics.value = false }
-    fun openSearch() { _overlay.value = AppOverlay.Search }
+    fun openSearch() {
+        _overlay.value = AppOverlay.Search
+        val stale = System.currentTimeMillis() - lastHotKeywordsFetchedAtMs > 5 * 60_000L
+        if (_searchState.value.hotKeywords.isEmpty() || stale) {
+            refreshHotKeywords(showFeedback = false)
+        }
+    }
+
+    fun refreshHotKeywords(showFeedback: Boolean = true) {
+        if (_searchState.value.isLoadingHotKeywords) return
+        viewModelScope.launch {
+            _searchState.update { it.copy(isLoadingHotKeywords = true) }
+            val fresh = runCatching { repository.fetchLiveHotKeywords(16) }.getOrDefault(emptyList())
+            if (fresh.isNotEmpty()) {
+                lastHotKeywordsFetchedAtMs = System.currentTimeMillis()
+                _searchState.update { it.copy(hotKeywords = fresh, isLoadingHotKeywords = false) }
+                if (showFeedback) showToast("已更新实时热搜词")
+            } else {
+                _searchState.update { it.copy(isLoadingHotKeywords = false) }
+                if (showFeedback) showToast("热搜刷新失败，请检查网络")
+            }
+        }
+    }
 
     // ===================================== NETEASE SONG COMMENTS =====================================
 

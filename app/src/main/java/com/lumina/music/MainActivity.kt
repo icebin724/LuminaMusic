@@ -1,7 +1,11 @@
 package com.lumina.music
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -22,14 +26,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +76,11 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
         setContent {
             val library by viewModel.libraryState.collectAsState()
             val showPlayer by viewModel.showPlayer.collectAsState()
@@ -130,6 +142,11 @@ private fun LuminaRootScreen(
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
 
+    // Hoisted scroll states & Mine tab so returning from PlaylistDetail/Search/Settings restores exact position!
+    val homeListState = rememberLazyListState()
+    val mineListState = rememberLazyListState()
+    var mineSelectedPlaylistTab by rememberSaveable { mutableIntStateOf(0) }
+
     // Native Android Photo Picker for importing local gallery avatar (no runtime storage permission required!)
     val avatarPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -184,6 +201,7 @@ private fun LuminaRootScreen(
                             onPlayPlaylist = { viewModel.playPlaylist(it) },
                             onOpenPlaylist = { pl -> viewModel.openPlaylist(pl, refreshFromNetwork = false) },
                             onToggleFavorite = viewModel::toggleFavorite,
+                            listState = homeListState,
                         )
                     } else {
                         val fallbackCover = homeFeed.featuredCards.firstOrNull()?.coverUrl.orEmpty()
@@ -223,6 +241,9 @@ private fun LuminaRootScreen(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                             },
+                            selectedPlaylistTab = mineSelectedPlaylistTab,
+                            onSelectPlaylistTab = { mineSelectedPlaylistTab = it },
+                            listState = mineListState,
                         )
                     }
                 }
@@ -239,6 +260,7 @@ private fun LuminaRootScreen(
                         onSubmit = viewModel::submitSearch,
                         onPlatformSelect = viewModel::setSearchPlatform,
                         onClearHistory = viewModel::clearSearchHistory,
+                        onRefreshHotKeywords = { viewModel.refreshHotKeywords(showFeedback = true) },
                         onPlayTrack = viewModel::playTrack,
                         onToggleFavorite = viewModel::toggleFavorite,
                         onOpenPlaylistPicker = viewModel::openPlaylistPicker,
@@ -307,7 +329,7 @@ private fun LuminaRootScreen(
                             viewModel.updateLxConfig { it.copy(enableSmartBackup = enabled) }
                         },
                         onTogglePauseOnError = { enabled ->
-                            viewModel.updateLxConfig { it.copy(pauseOnError = enabled) }
+                            viewModel.updateLxConfig { it.copy(autoRecoverPlayback = enabled, pauseOnError = !enabled) }
                         },
                         onSelectQuality = { q ->
                             viewModel.updateLxConfig { it.copy(preferredQuality = q) }
