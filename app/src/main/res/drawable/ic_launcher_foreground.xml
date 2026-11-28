@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle frosted glass halo -->
+    <path
+        android:fillColor="#14FA2D48"
+        android:pathData="M54,22 A32,32 0 1,1 53.99,22 Z" />
+    <!-- Refined Apple-Music-inspired crisp double note -->
+    <path
+        android:fillColor="#FA2D48"
+        android:pathData="M43,66.5 C43,70.64 39.42,74 35,74 C30.58,74 27,70.64 27,66.5 C27,62.36 30.58,59 35,59 C36.68,59 38.23,59.48 39.5,60.31 L39.5,38.2 C39.5,36.6 40.62,35.22 42.19,34.89 L68.19,29.42 C70.27,28.98 72.25,30.57 72.25,32.7 L72.25,61.5 C72.25,65.64 68.67,69 64.25,69 C59.83,69 56.25,65.64 56.25,61.5 C56.25,57.36 59.83,54 64.25,54 C65.93,54 67.48,54.48 68.75,55.31 L68.75,38.4 L43,43.82 Z" />
+</vector>

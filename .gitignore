@@ -1,0 +1,27 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+.kotlin/
+captures/
+
+# Local environment & signing secrets (NEVER commit!)
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+
+# Built APK artifacts (distributed via GitHub Releases)
+dist/
+*.apk
+*.aab
+
+# Internal AI handoff notes
+HANDOFF.md
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

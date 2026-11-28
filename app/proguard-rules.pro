@@ -1,0 +1,4 @@
+-keepattributes *Annotation*
+-keep class com.lumina.music.data.model.** { *; }
+-dontwarn org.mozilla.javascript.**
+-keep class org.mozilla.javascript.** { *; }

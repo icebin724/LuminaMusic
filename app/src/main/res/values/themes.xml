@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.LuminaMusic" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/lumina_canvas</item>
+    </style>
+    <color name="lumina_canvas">#F5F6F8</color>
+</resources>
