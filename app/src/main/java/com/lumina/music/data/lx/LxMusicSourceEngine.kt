@@ -2,15 +2,15 @@ package com.lumina.music.data.lx
 
 import com.lumina.music.data.model.AudioQuality
 import com.lumina.music.data.model.LxHealthResult
+import com.lumina.music.data.model.LxScriptSource
 import com.lumina.music.data.model.LxSourceConfig
 import com.lumina.music.data.model.MusicTrack
 import com.lumina.music.data.model.ResolvedStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,7 +21,6 @@ import org.mozilla.javascript.Function
 import org.mozilla.javascript.NativeObject
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
-import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -30,148 +29,225 @@ data class LxScriptMetadata(
     val description: String,
     val version: String,
     val author: String,
-    val detectedApiUrl: String?,
-    val detectedApiKey: String?,
-    val supportedSources: List<String>,
+    val homepage: String = "",
+    val supportedSources: List<String> = listOf("wy", "tx", "kw", "kg", "mg"),
 )
 
 /**
- * Implements the LX Music (洛雪音乐) custom source protocol learned from Huibq/keep-alive:
- * 1. Direct Huibq REST protocol: GET {apiBaseUrl}/url/{source}/{songId}/{quality}
- *    with headers X-Request-Key and User-Agent: lx-music-mobile/2.0.0
- * 2. Embedded Rhino JS runtime implementing `globalThis.lx` (`EVENT_NAMES`, `on`, `send`,
- *    `request`, `utils`, `env`, `version`) so users can import Huibq/keep-alive/render_api.js
- *    or ANY third-party LX Music custom source `.js` script directly inside the app.
+ * Manages LX Music (洛雪音乐) custom `.js` audio sources:
+ * - Default built-in CCNET-quiet source (downloaded & cached on disk automatically)
+ * - Unlimited user-added LX `.js` sources (imported via URL or local `.js` file) with instant switching
+ * - Executes modern ES2024+ obfuscated scripts (like 2 MB `CCNET.js`) via persistent Android Chromium V8
+ *   `WebViewLxJsRuntime`, with an embedded Rhino fallback for lightweight scripts / JVM unit tests.
  */
 class LxMusicSourceEngine(
     private val httpClient: OkHttpClient,
     private val json: Json,
+    private val scriptStorage: LxScriptStorage? = null,
+    private val jsRuntime: LxJsRuntime? = null,
 ) {
-    private val lxHttpClient = httpClient.newBuilder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
-        .writeTimeout(7, TimeUnit.SECONDS)
+    private val downloadClient = httpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
-    fun parseScriptMetadata(scriptText: String): LxScriptMetadata {
+    private val rhinoHttpClient = httpClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadMutex = Mutex()
+
+    fun parseScriptMetadata(scriptText: String, fallbackName: String = "自定义洛雪音源"): LxScriptMetadata {
+        // Scan only the header block to stay O(1) even on 2 MB+ obfuscated scripts
+        val headerSlice = scriptText.take(4096)
         fun headerTag(tag: String): String =
-            Regex("""@$tag\s+([^\r\n*]+)""").find(scriptText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            Regex("""@$tag\s+([^\r\n*]+)""").find(headerSlice)?.groupValues?.getOrNull(1)?.trim().orEmpty()
 
-        val apiUrl = Regex("""(?:API_URL|apiUrl|baseUrl)\s*=\s*['"](https?://[^'"]+)['"]""")
-            .find(scriptText)?.groupValues?.getOrNull(1)?.trimEnd('/')
-        val apiKey = Regex("""(?:(?:API_KEY|apiKey|requestKey)\s*=|['"]?X-Request-Key['"]?\s*:)\s*['"]([^'"]+)['"]""")
-            .find(scriptText)?.groupValues?.getOrNull(1)?.trim()
-
-        val sources = listOf("kw", "kg", "tx", "wy", "mg").filter { src ->
-            Regex("""\b$src\s*:""").containsMatchIn(scriptText)
-        }.ifEmpty { listOf("kw", "kg", "tx", "wy", "mg") }
+        val detectedSources = listOf("wy", "tx", "kw", "kg", "mg").filter { src ->
+            Regex("""\b$src\s*:""").containsMatchIn(headerSlice)
+        }.ifEmpty { listOf("wy", "tx", "kw", "kg", "mg") }
 
         return LxScriptMetadata(
-            name = headerTag("name").ifBlank { "自定义洛雪音源" },
+            name = headerTag("name").ifBlank { fallbackName },
             description = headerTag("description"),
             version = headerTag("version").ifBlank { "v1.0.0" },
             author = headerTag("author").ifBlank { "Community" },
-            detectedApiUrl = apiUrl,
-            detectedApiKey = apiKey,
-            supportedSources = sources,
+            homepage = headerTag("homepage"),
+            supportedSources = detectedSources,
         )
     }
 
-    suspend fun fetchRemoteScript(url: String): Result<Pair<String, LxScriptMetadata>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
+    fun isScriptCached(sourceId: String): Boolean = scriptStorage?.hasScript(sourceId) == true
+
+    fun cachedSizeBytes(sourceId: String): Long = scriptStorage?.scriptSizeBytes(sourceId) ?: 0L
+
+    fun saveLocalScript(sourceId: String, scriptText: String) {
+        scriptStorage?.saveScript(sourceId, scriptText)
+        jsRuntime?.invalidateLoadedScript(sourceId)
+    }
+
+    fun deleteLocalScript(sourceId: String) {
+        scriptStorage?.deleteScript(sourceId)
+        jsRuntime?.invalidateLoadedScript(sourceId)
+    }
+
+    fun invalidateRuntime(sourceId: String? = null) {
+        jsRuntime?.invalidateLoadedScript(sourceId)
+    }
+
+    fun validateScriptText(body: String): Result<Unit> {
+        val trimmed = body.trimStart()
+        if (trimmed.length < 40) {
+            return Result.failure(IllegalArgumentException("脚本内容过短，不是有效的洛雪音源"))
+        }
+        val lowerPrefix = trimmed.take(256).lowercase()
+        if (lowerPrefix.startsWith("<!doctype") || lowerPrefix.startsWith("<html") || lowerPrefix.startsWith("<?xml")) {
+            return Result.failure(IllegalArgumentException("链接返回了网页而非 JS 音源脚本，请检查直链地址"))
+        }
+        val looksLikeLx = body.contains("lx", ignoreCase = true) ||
+            body.contains("EVENT_NAMES") ||
+            body.contains("musicUrl") ||
+            body.contains("globalThis")
+        if (!looksLikeLx) {
+            return Result.failure(IllegalArgumentException("文件内容不是有效的洛雪音源 JS 脚本"))
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun fetchRemoteScript(
+        url: String,
+        fallbackUrl: String = "",
+    ): Result<Pair<String, LxScriptMetadata>> = withContext(Dispatchers.IO) {
+        val urls = listOf(url.trim(), fallbackUrl.trim()).filter { it.startsWith("http", ignoreCase = true) }.distinct()
+        if (urls.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("请输入以 http:// 或 https:// 开头的脚本直链"))
+        }
+
+        var lastError: Throwable? = null
+        for (targetUrl in urls) {
+            val attempt = runCatching {
                 val req = Request.Builder()
-                    .url(url.trim())
-                    .header("User-Agent", "lx-music-mobile/2.0.0")
+                    .url(targetUrl)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) LuminaMusic/2.3")
+                    .header("Accept", "*/*")
                     .get()
                     .build()
-                lxHttpClient.newCall(req).execute().use { resp ->
+                downloadClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         error("HTTP ${resp.code}: 无法下载音源脚本")
                     }
                     val body = resp.body?.string().orEmpty()
-                    if (body.length < 40 || (!body.contains("lx") && !body.contains("musicUrl") && !body.contains("http"))) {
-                        error("文件内容不是有效的洛雪音源 JS 脚本")
-                    }
+                    validateScriptText(body).getOrThrow()
                     body to parseScriptMetadata(body)
                 }
             }
+            if (attempt.isSuccess) return@withContext attempt
+            lastError = attempt.exceptionOrNull()
         }
+        Result.failure(lastError ?: IllegalStateException("音源脚本下载失败"))
+    }
 
-    suspend fun checkHealth(config: LxSourceConfig): LxHealthResult = withContext(Dispatchers.IO) {
-        val baseUrl = config.apiBaseUrl.trim().trimEnd('/')
-        if (baseUrl.isBlank()) {
-            return@withContext LxHealthResult(
-                isReachable = false,
-                statusTitle = "未配置音源地址",
-                detail = "请填写洛雪音源 API 地址或导入 JS 音源脚本",
-            )
+    /**
+     * Returns cached script text from local disk, or automatically fetches & caches it from `source.scriptUrl`.
+     */
+    suspend fun ensureScriptText(
+        source: LxScriptSource,
+        forceRedownload: Boolean = false,
+    ): Result<Pair<String, LxScriptMetadata?>> = withContext(Dispatchers.IO) {
+        if (!forceRedownload) {
+            scriptStorage?.readScript(source.id)?.let { cached ->
+                return@withContext Result.success(cached to null)
+            }
         }
-        val start = System.currentTimeMillis()
-        try {
-            val req = Request.Builder()
-                .url("$baseUrl/url/tx/0039MnYb0qxYhV/128k")
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "lx-music-mobile/2.0.0")
-                .apply {
-                    if (config.apiKey.isNotBlank()) {
-                        header("X-Request-Key", config.apiKey.trim())
-                    }
-                }
-                .get()
-                .build()
-            lxHttpClient.newCall(req).execute().use { resp ->
-                val latency = System.currentTimeMillis() - start
-                val raw = resp.body?.string().orEmpty()
-                val lower = raw.lowercase()
-                when {
-                    lower.contains("service suspended") -> LxHealthResult(
-                        isReachable = false,
-                        statusTitle = "Render 节点已暂停 (Suspended)",
-                        detail = "Huibq 默认免费节点当前被托管商挂起，已自动启用内置智能备用音源保障正常播放，您也可导入新的洛雪 JS 音源替换。",
-                        latencyMs = latency,
-                    )
-                    raw.trimStart().startsWith("{") -> {
-                        val obj = json.parseToJsonElement(raw).jsonObject
-                        val code = obj["code"]?.jsonPrimitive?.intOrNull
-                        val url = obj["url"]?.jsonPrimitive?.content.orEmpty()
-                        if (code == 0 && url.startsWith("http")) {
-                            LxHealthResult(
-                                isReachable = true,
-                                statusTitle = "音源连接正常",
-                                detail = "成功响应 (${latency}ms)，已就绪 ${config.preferredQuality.label}",
-                                latencyMs = latency,
-                            )
-                        } else {
-                            val msg = obj["msg"]?.jsonPrimitive?.content ?: "code=$code"
-                            LxHealthResult(
-                                isReachable = false,
-                                statusTitle = "音源返回异常 ($msg)",
-                                detail = when (code) {
-                                    1 -> "当前 IP 被临时限制，请切换网络或使用备用音源"
-                                    5 -> "请求过于频繁，请稍候再试"
-                                    else -> "服务端返回: $msg"
-                                },
-                                latencyMs = latency,
-                            )
-                        }
-                    }
-                    else -> LxHealthResult(
-                        isReachable = false,
-                        statusTitle = "节点不可用 (HTTP ${resp.code})",
-                        detail = "目标服务器未返回有效 JSON，建议开启智能备用音源或更换节点。",
-                        latencyMs = latency,
-                    )
+        downloadMutex.withLock {
+            if (!forceRedownload) {
+                scriptStorage?.readScript(source.id)?.let { cached ->
+                    return@withLock Result.success(cached to null)
                 }
             }
-        } catch (e: Exception) {
-            LxHealthResult(
+            if (source.scriptUrl.isBlank()) {
+                return@withLock Result.failure(IllegalStateException("本地脚本文件缺失，请重新导入「${source.name}」"))
+            }
+            val fetched = fetchRemoteScript(source.scriptUrl, source.fallbackScriptUrl)
+            fetched.onSuccess { (scriptText, _) ->
+                scriptStorage?.saveScript(source.id, scriptText)
+                jsRuntime?.invalidateLoadedScript(source.id)
+            }
+        }
+    }
+
+    /**
+     * Silently ensures the active LX script is downloaded and warmed up in V8 so the first play feels snappy.
+     */
+    suspend fun warmUpSource(source: LxScriptSource): Result<LxRuntimeInitInfo> {
+        val scriptRes = ensureScriptText(source, forceRedownload = false)
+        val scriptText = scriptRes.getOrElse { return Result.failure(it) }.first
+        val runtime = jsRuntime ?: return Result.success(
+            LxRuntimeInitInfo(source.id, source.supportedSources, 0L)
+        )
+        return runtime.ensureLoaded(source, scriptText)
+    }
+
+    suspend fun checkHealth(
+        config: LxSourceConfig,
+        forceRedownload: Boolean = false,
+    ): LxHealthResult = withContext(Dispatchers.IO) {
+        val active = config.activeSource()
+            ?: return@withContext LxHealthResult(
                 isReachable = false,
-                statusTitle = "连接超时或失败",
-                detail = e.message ?: "请检查网络或代理设置",
+                statusTitle = "尚未配置洛雪音源",
+                detail = "请在下方导入在线或本地 .js 音源脚本",
+            )
+
+        val start = System.currentTimeMillis()
+        val scriptRes = ensureScriptText(active, forceRedownload = forceRedownload)
+        if (scriptRes.isFailure) {
+            return@withContext LxHealthResult(
+                isReachable = false,
+                statusTitle = "脚本获取失败",
+                detail = scriptRes.exceptionOrNull()?.message ?: "无法下载或读取「${active.name}」",
                 latencyMs = System.currentTimeMillis() - start,
             )
         }
+        val scriptText = scriptRes.getOrThrow().first
+        val sizeText = formatScriptSize(scriptText.toByteArray(Charsets.UTF_8).size.toLong())
+
+        val runtime = jsRuntime
+        if (runtime != null) {
+            val initRes = runtime.ensureLoaded(active, scriptText)
+            val elapsed = System.currentTimeMillis() - start
+            return@withContext initRes.fold(
+                onSuccess = { info ->
+                    val plats = info.supportedPlatforms.joinToString("/") { it.uppercase() }
+                    LxHealthResult(
+                        isReachable = true,
+                        statusTitle = "${active.name} 已就绪",
+                        detail = "V8 引擎初始化成功 (${elapsed}ms) · 支持 $plats · 本地缓存 $sizeText",
+                        latencyMs = elapsed,
+                    )
+                },
+                onFailure = { err ->
+                    LxHealthResult(
+                        isReachable = false,
+                        statusTitle = "脚本初始化异常",
+                        detail = err.message ?: "该脚本未能完成 lx.send('inited') 初始化",
+                        latencyMs = elapsed,
+                    )
+                },
+            )
+        }
+
+        LxHealthResult(
+            isReachable = true,
+            statusTitle = "${active.name} 已缓存",
+            detail = "脚本校验通过 · 大小 $sizeText",
+            latencyMs = System.currentTimeMillis() - start,
+        )
     }
 
     suspend fun resolveMusicUrl(
@@ -180,106 +256,74 @@ class LxMusicSourceEngine(
         quality: AudioQuality = config.preferredQuality,
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
         if (!config.enableLxPrimary) {
-            return@withContext Result.failure(IllegalStateException("LX 主音源已关闭"))
+            return@withContext Result.failure(IllegalStateException("洛雪自定义音源已关闭"))
         }
+        val active = config.activeSource()
+            ?: return@withContext Result.failure(IllegalStateException("未选择可用的洛雪音源"))
 
-        // First: if the user imported a custom non-Huibq LX JS script, execute it inside Rhino.
-        val script = config.customScriptContent.trim()
-        val isCustomJs = script.isNotBlank() &&
-            !script.contains(LxSourceConfig.DEFAULT_API_URL) &&
-            script.contains("EVENT_NAMES")
-
-        if (isCustomJs) {
-            val jsResult = executeLxJsScript(script, track, quality)
-            if (jsResult.isSuccess) return@withContext jsResult
-        }
-
-        // Standard Huibq/keep-alive REST protocol (exact match with render_api.js):
-        // GET ${API_URL}/url/${source}/${songId}/${quality}
-        val baseUrl = config.apiBaseUrl.trim().trimEnd('/')
-        if (baseUrl.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("未配置洛雪音源 API 地址"))
-        }
-
-        // Huibq render_api.js supports kw, kg, tx, wy, mg with 128k / 320k
         val sourceCode = track.platform.code
-        if (sourceCode !in setOf("kw", "kg", "tx", "wy", "mg")) {
-            return@withContext Result.failure(IllegalArgumentException("该平台暂不在默认洛雪源列表内: $sourceCode"))
-        }
-        val lxQuality = when (quality) {
-            AudioQuality.STANDARD_128K -> "128k"
-            AudioQuality.HIGH_320K -> "320k"
-            AudioQuality.LOSSLESS_FLAC ->
-                if (baseUrl == LxSourceConfig.DEFAULT_API_URL) "320k" else "flac"
+        if (sourceCode !in setOf("wy", "tx", "kw", "kg", "mg")) {
+            return@withContext Result.failure(IllegalArgumentException("该曲目平台 ($sourceCode) 不在洛雪标准平台内"))
         }
 
-        runCatching {
-            val req = Request.Builder()
-                .url("$baseUrl/url/$sourceCode/${track.songId}/$lxQuality")
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "lx-music-mobile/2.0.0")
-                .apply {
-                    if (config.apiKey.isNotBlank()) {
-                        header("X-Request-Key", config.apiKey.trim())
-                    }
-                }
-                .get()
-                .build()
+        val scriptText = ensureScriptText(active, forceRedownload = false)
+            .getOrElse { return@withContext Result.failure(it) }
+            .first
 
-            lxHttpClient.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (raw.contains("Service Suspended", ignoreCase = true)) {
-                    error("Huibq Render 服务当前已暂停")
-                }
-                if (!raw.trimStart().startsWith("{")) {
-                    error("音源返回非 JSON 响应 (HTTP ${resp.code})")
-                }
-                val obj = json.parseToJsonElement(raw).jsonObject
-                val code = obj["code"]?.jsonPrimitive?.intOrNull ?: -1
-                when (code) {
-                    0 -> {
-                        val url = obj["url"]?.jsonPrimitive?.content
-                            ?: obj["data"]?.jsonPrimitive?.content
-                            ?: error("音源返回空链接")
-                        if (!url.startsWith("http")) error("音源链接格式无效")
-                        ResolvedStream(
-                            url = url,
-                            qualityLabel = if (lxQuality == "flac") "SQ" else lxQuality.uppercase(),
-                            sourceLabel = "${config.name} · ${track.platform.badge}",
-                            bitrate = if (lxQuality == "128k") 128 else if (lxQuality == "flac") 999 else 320,
-                            isFromLxPrimary = true,
-                        )
-                    }
-                    1 -> error("block ip (IP被风控限制)")
-                    2 -> error("get music url failed (获取链接失败)")
-                    4 -> error("internal server error")
-                    5 -> error("too many requests (请求过于频繁)")
-                    6 -> error("param error")
-                    else -> error(obj["msg"]?.jsonPrimitive?.content ?: "unknown error ($code)")
-                }
+        val resolvedUrlResult = if (jsRuntime != null) {
+            jsRuntime.resolveMusicUrl(active, scriptText, track, quality, timeoutMs = 16_000L)
+        } else {
+            executeLxJsScript(scriptText, track, quality, active.shortDisplayName).map { it.url }
+        }
+
+        resolvedUrlResult.map { finalUrl ->
+            val inferredQualityBadge = inferQualityBadge(finalUrl, quality)
+            val inferredBitrate = when (inferredQualityBadge) {
+                "SQ" -> 999
+                "320K" -> 320
+                else -> 128
             }
+            ResolvedStream(
+                url = finalUrl,
+                qualityLabel = inferredQualityBadge,
+                sourceLabel = formatLxSourcePillLabel(active.shortDisplayName, track.platform.pillName, inferredQualityBadge),
+                bitrate = inferredBitrate,
+                isFromLxPrimary = true,
+                isOfficialDirect = false,
+            )
+        }
+    }
+
+    internal fun inferQualityBadge(url: String, requested: AudioQuality): String {
+        val lower = url.lowercase()
+        return when {
+            lower.contains(".flac") || lower.contains("flac") -> "SQ"
+            lower.contains("320") -> "320K"
+            lower.contains("128") -> "HQ"
+            requested == AudioQuality.LOSSLESS_FLAC && lower.contains(".mp3") -> "320K"
+            else -> requested.badge
         }
     }
 
     /**
-     * Executes an LX Music custom source `.js` script inside a sandboxed Rhino ES6 runtime
-     * exposing `globalThis.lx` (`EVENT_NAMES`, `request`, `on`, `send`, `utils`, `env`, `version`).
+     * Embedded Rhino ES6 fallback runtime (primarily used for JVM unit tests and simple non-async scripts
+     * when `WebViewLxJsRuntime` is not attached).
      */
     internal fun executeLxJsScript(
         rawScript: String,
         track: MusicTrack,
         quality: AudioQuality,
+        sourceShortName: String = "自定义",
     ): Result<ResolvedStream> = runCatching {
         val cx = Context.enter()
         try {
-            cx.optimizationLevel = -1 // Required on Android (no JVM bytecode emitter)
+            cx.optimizationLevel = -1
             cx.languageVersion = Context.VERSION_ES6
             val scope = cx.initStandardObjects()
 
             var requestHandler: Function? = null
             var initedInfo: String? = null
 
-            // Build globalThis.lx bridge
             val lxObj = NativeObject()
             val eventNames = NativeObject().apply {
                 put("inited", this, "inited")
@@ -291,49 +335,27 @@ class LxMusicSourceEngine(
             lxObj.put("version", lxObj, "2.0.0")
             lxObj.put("currentScriptInfo", lxObj, NativeObject())
 
-            // lx.on(eventName, handler)
             lxObj.put("on", lxObj, object : BaseFunction() {
-                override fun call(
-                    cx: Context,
-                    scope: Scriptable,
-                    thisObj: Scriptable?,
-                    args: Array<out Any?>,
-                ): Any? {
+                override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any? {
                     val event = args.getOrNull(0)?.toString()
                     val fn = args.getOrNull(1) as? Function
-                    if (event == "request" && fn != null) {
-                        requestHandler = fn
-                    }
+                    if (event == "request" && fn != null) requestHandler = fn
                     return Context.getUndefinedValue()
                 }
             })
 
-            // lx.send(eventName, data)
             lxObj.put("send", lxObj, object : BaseFunction() {
-                override fun call(
-                    cx: Context,
-                    scope: Scriptable,
-                    thisObj: Scriptable?,
-                    args: Array<out Any?>,
-                ): Any? {
+                override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any? {
                     initedInfo = args.getOrNull(0)?.toString()
                     return Context.getUndefinedValue()
                 }
             })
 
-            // lx.request(url, options, callback)
             lxObj.put("request", lxObj, object : BaseFunction() {
-                override fun call(
-                    cx: Context,
-                    scope: Scriptable,
-                    thisObj: Scriptable?,
-                    args: Array<out Any?>,
-                ): Any? {
+                override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any? {
                     val url = args.getOrNull(0)?.toString().orEmpty()
                     val opts = args.getOrNull(1) as? Scriptable
-                    val callback = args.getOrNull(2) as? Function
-                    if (callback == null) return Context.getUndefinedValue()
-
+                    val callback = args.getOrNull(2) as? Function ?: return Context.getUndefinedValue()
                     try {
                         val method = opts?.get("method", opts)?.takeIf { it != Scriptable.NOT_FOUND }
                             ?.toString()?.uppercase() ?: "GET"
@@ -345,14 +367,12 @@ class LxMusicSourceEngine(
                             if (v.isNotBlank()) reqBuilder.header(k, v)
                         }
                         if (method == "POST" || method == "PUT") {
-                            val bodyVal = opts?.get("body", opts)?.takeIf { it != Scriptable.NOT_FOUND }
-                                ?.toString().orEmpty()
+                            val bodyVal = opts?.get("body", opts)?.takeIf { it != Scriptable.NOT_FOUND }?.toString().orEmpty()
                             reqBuilder.method(method, bodyVal.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         } else {
                             reqBuilder.get()
                         }
-
-                        lxHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        rhinoHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                             val rawBody = resp.body?.string().orEmpty()
                             val respObj = NativeObject()
                             respObj.put("statusCode", respObj, resp.code)
@@ -375,15 +395,11 @@ class LxMusicSourceEngine(
                 }
             })
 
-            // lx.utils (crypto md5 & buffer base64 helpers)
             val utilsObj = NativeObject()
             val cryptoObj = NativeObject().apply {
                 put("md5", this, object : BaseFunction() {
-                    override fun call(cx: Context, s: Scriptable, t: Scriptable?, args: Array<out Any?>): Any {
-                        val input = args.getOrNull(0)?.toString().orEmpty()
-                        val md = MessageDigest.getInstance("MD5").digest(input.toByteArray())
-                        return md.joinToString("") { "%02x".format(it) }
-                    }
+                    override fun call(cx: Context, s: Scriptable, t: Scriptable?, args: Array<out Any?>): Any =
+                        LxCryptoUtils.md5(args.getOrNull(0)?.toString().orEmpty())
                 })
             }
             val bufferObj = NativeObject().apply {
@@ -403,7 +419,6 @@ class LxMusicSourceEngine(
             utilsObj.put("buffer", utilsObj, bufferObj)
             lxObj.put("utils", lxObj, utilsObj)
 
-            // Expose globalThis + lx + console + deterministic synchronous Promise for IO-thread bridge
             ScriptableObject.putProperty(scope, "lx", lxObj)
             cx.evaluateString(
                 scope,
@@ -510,15 +525,33 @@ class LxMusicSourceEngine(
             val finalUrl = resolvedUrl?.takeIf { it.startsWith("http") }
                 ?: error("LX 脚本未返回有效的音频播放链接")
 
+            val qBadge = inferQualityBadge(finalUrl, quality)
             ResolvedStream(
                 url = finalUrl,
-                qualityLabel = quality.badge,
-                sourceLabel = "LX 自定义脚本 · ${track.platform.badge}",
+                qualityLabel = qBadge,
+                sourceLabel = formatLxSourcePillLabel(sourceShortName, track.platform.pillName, qBadge),
                 bitrate = quality.bitrate,
                 isFromLxPrimary = true,
             )
         } finally {
             Context.exit()
+        }
+    }
+
+    companion object {
+        fun formatLxSourcePillLabel(
+            sourceShortName: String,
+            platformPillName: String,
+            qualityBadge: String,
+        ): String {
+            val cleanName = sourceShortName.trim().ifBlank { "自定义" }
+            return "洛雪·$cleanName($platformPillName) · $qualityBadge"
+        }
+
+        fun formatScriptSize(bytes: Long): String = when {
+            bytes >= 1024L * 1024L -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> String.format("%.0f KB", bytes / 1024.0)
+            else -> "$bytes B"
         }
     }
 }

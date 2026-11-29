@@ -133,6 +133,8 @@ private fun LuminaRootScreen(
     val lxHealth by viewModel.lxHealth.collectAsState()
     val isCheckingHealth by viewModel.isCheckingHealth.collectAsState()
     val isImportingScript by viewModel.isImportingScript.collectAsState()
+    val refreshingLxSourceId by viewModel.refreshingLxSourceId.collectAsState()
+    val lxCacheRevision by viewModel.lxCacheRevision.collectAsState()
     val lxImportMessage by viewModel.lxImportMessage.collectAsState()
     val qrState by viewModel.qrState.collectAsState()
     val loginBusy by viewModel.loginBusy.collectAsState()
@@ -153,6 +155,15 @@ private fun LuminaRootScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.importAvatarFromGallery(uri)
+        }
+    }
+
+    // Native Android Document Picker for importing local `.js` LX Music custom source scripts
+    val lxScriptPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLxScriptFromLocalUri(uri)
         }
     }
 
@@ -302,7 +313,10 @@ private fun LuminaRootScreen(
                         health = lxHealth,
                         isCheckingHealth = isCheckingHealth,
                         isImporting = isImportingScript,
+                        refreshingSourceId = refreshingLxSourceId,
+                        lxCacheRevision = lxCacheRevision,
                         importMessage = lxImportMessage,
+                        cacheSummaryProvider = viewModel::getLxCacheSummary,
                         onBack = viewModel::closeOverlay,
                         onSelectTheme = viewModel::setThemeMode,
                         onSelectSourceMode = viewModel::switchActiveSourceMode,
@@ -314,14 +328,14 @@ private fun LuminaRootScreen(
                         },
                         onLogoutNetease = viewModel::logoutNetease,
                         onCheckHealth = { viewModel.checkLxHealth() },
+                        onSelectLxSource = viewModel::selectLxSource,
+                        onRefreshLxSource = viewModel::refreshLxSource,
+                        onDeleteLxSource = viewModel::deleteLxSource,
                         onImportUrl = viewModel::importLxScriptFromUrl,
-                        onSaveApiConfig = { baseUrl, key ->
-                            val cleanUrl = baseUrl.trim().trimEnd('/')
-                            val updated = library.lxConfig.copy(apiBaseUrl = cleanUrl, apiKey = key.trim())
-                            viewModel.updateLxConfig { updated }
-                            viewModel.checkLxHealth(updated)
-                            viewModel.showToast("已保存节点配置")
+                        onRequestPickLocalScript = {
+                            lxScriptPickerLauncher.launch(arrayOf("*/*"))
                         },
+                        onRestoreDefaultCcnet = viewModel::restoreDefaultCcnetSource,
                         onToggleLxPrimary = { enabled ->
                             viewModel.updateLxConfig { it.copy(enableLxPrimary = enabled) }
                         },
@@ -335,7 +349,6 @@ private fun LuminaRootScreen(
                             viewModel.updateLxConfig { it.copy(preferredQuality = q) }
                             viewModel.showToast("已切换优先音质：${q.label}")
                         },
-                        onResetDefault = viewModel::resetHuibqDefault,
                     )
                 }
 

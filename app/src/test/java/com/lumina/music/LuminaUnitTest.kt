@@ -1,10 +1,16 @@
 package com.lumina.music
 
+import com.lumina.music.data.lx.LxCryptoUtils
+import com.lumina.music.data.lx.LxJsRuntime
 import com.lumina.music.data.lx.LxMusicSourceEngine
+import com.lumina.music.data.lx.LxRuntimeInitInfo
+import com.lumina.music.data.lx.LxScriptStorage
 import com.lumina.music.data.lyrics.LrcParser
 import com.lumina.music.data.model.ActiveSourceMode
 import com.lumina.music.data.model.AudioQuality
 import com.lumina.music.data.model.HomeFeedSource
+import com.lumina.music.data.model.LxScriptSource
+import com.lumina.music.data.model.LxSourceConfig
 import com.lumina.music.data.model.MusicPlatform
 import com.lumina.music.data.model.MusicTrack
 import com.lumina.music.data.netease.NeteaseCrypto
@@ -15,9 +21,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class LuminaUnitTest {
 
@@ -51,31 +59,133 @@ class LuminaUnitTest {
     }
 
     @Test
-    fun lxEngine_parsesHuibqKeepAliveScriptMetadata() {
-        val huibqScript = """
-            /*!
-             * @name Huibq_lxmusic源
-             * @description Github搜索“洛雪音乐音源”，禁止批量下载！
-             * @version v1.2.0
-             * @author Huibq
-             */
-            const API_URL = 'https://lxmusicapi.onrender.com'
-            const API_KEY = 'share-v3'
-            const MUSIC_QUALITY = {
-              kw: ['128k', '320k'],
-              tx: ['128k', '320k'],
-              wy: ['128k', '320k'],
-            }
-        """.trimIndent()
+    fun lxEngine_defaultsToCcnetAndSanitizesLegacyHuibq() {
+        val defaultCfg = LxSourceConfig()
+        assertEquals(1, defaultCfg.sources.size)
+        assertEquals(LxSourceConfig.DEFAULT_CCNET_ID, defaultCfg.activeSourceId)
+        assertEquals("CCNET-quiet", defaultCfg.activeSource()?.name)
+        assertEquals(LxSourceConfig.DEFAULT_CCNET_URL, defaultCfg.activeSource()?.scriptUrl)
 
+        val legacyCfg = LxSourceConfig(
+            sources = listOf(
+                LxScriptSource(
+                    id = "legacy_huibq",
+                    name = "Huibq_lxmusic源",
+                    scriptUrl = "https://fastly.jsdelivr.net/gh/Huibq/keep-alive/render_api.js",
+                )
+            ),
+            activeSourceId = "legacy_huibq",
+            name = "Huibq 洛雪音源",
+            apiBaseUrl = "https://lxmusicapi.onrender.com",
+        ).sanitized()
+        assertEquals(LxSourceConfig.DEFAULT_CCNET_ID, legacyCfg.activeSourceId)
+        assertTrue(legacyCfg.sources.none { it.name.contains("Huibq", ignoreCase = true) })
+        assertEquals("CCNET-quiet", legacyCfg.activeSource()?.name)
+
+        val headerSample = """
+            /**
+             * @name CCNET-quiet
+             * @description 合并 27 个明文音源，同平台多源自动切换
+             * @version 3.7.0
+             * @author CCNET
+             */
+            globalThis.lx.on(globalThis.lx.EVENT_NAMES.request, async () => {});
+        """.trimIndent()
         val engine = LxMusicSourceEngine(httpClient, json)
-        val meta = engine.parseScriptMetadata(huibqScript)
-        assertEquals("Huibq_lxmusic源", meta.name)
-        assertEquals("v1.2.0", meta.version)
-        assertEquals("Huibq", meta.author)
-        assertEquals("https://lxmusicapi.onrender.com", meta.detectedApiUrl)
-        assertEquals("share-v3", meta.detectedApiKey)
-        assertTrue(meta.supportedSources.containsAll(listOf("kw", "tx", "wy")))
+        val meta = engine.parseScriptMetadata(headerSample)
+        assertEquals("CCNET-quiet", meta.name)
+        assertEquals("3.7.0", meta.version)
+        assertEquals("CCNET", meta.author)
+        assertTrue(meta.supportedSources.containsAll(listOf("wy", "tx", "kw")))
+    }
+
+    @Test
+    fun lxCryptoUtils_md5AesAndZlibRoundtrip() {
+        assertEquals("5d41402abc4b2a76b9719d911017c592", LxCryptoUtils.md5("hello"))
+        val plainB64 = LxCryptoUtils.strToBase64("lumina-music-test")
+        val keyB64 = LxCryptoUtils.strToBase64("1234567890abcdef")
+        val ivB64 = LxCryptoUtils.strToBase64("abcdef1234567890")
+        val cbc = LxCryptoUtils.aesEncryptBase64(plainB64, "aes-128-cbc", keyB64, ivB64)
+        val ecb = LxCryptoUtils.aesEncryptBase64(plainB64, "aes-128-ecb", keyB64, "")
+        assertTrue(LxCryptoUtils.decodeBase64(cbc).size == 32)
+        assertTrue(LxCryptoUtils.decodeBase64(ecb).size == 32)
+
+        val deflated = LxCryptoUtils.zlibDeflateBase64(plainB64)
+        val inflated = String(LxCryptoUtils.decodeBase64(LxCryptoUtils.zlibInflateBase64(deflated)), Charsets.UTF_8)
+        assertEquals("lumina-music-test", inflated)
+    }
+
+    @Test
+    fun lxRouting_lxAggregateModeUsesSelectedSourceAndDistinctPillLabels() = runBlocking {
+        val tempDir = Files.createTempDirectory("lumina_lx_test").toFile()
+        try {
+            val storage = LxScriptStorage(tempDir)
+            storage.saveScript(LxSourceConfig.DEFAULT_CCNET_ID, "/* ccnet mock */ globalThis.lx.on('request',()=>{});")
+            storage.saveScript("custom_star", "/* star mock */ globalThis.lx.on('request',()=>{});")
+
+            val fakeRuntime = object : LxJsRuntime {
+                override suspend fun ensureLoaded(source: LxScriptSource, scriptText: String) =
+                    Result.success(LxRuntimeInitInfo(source.id, listOf("wy", "tx", "kw"), 12L))
+
+                override suspend fun resolveMusicUrl(
+                    source: LxScriptSource,
+                    scriptText: String,
+                    track: MusicTrack,
+                    quality: AudioQuality,
+                    timeoutMs: Long,
+                ): Result<String> {
+                    val ext = if (source.id == "custom_star" && quality == AudioQuality.LOSSLESS_FLAC) "flac" else "mp3"
+                    return Result.success("https://cdn.${source.id}.example/${track.platform.code}/${track.songId}.$ext")
+                }
+
+                override fun invalidateLoadedScript(sourceId: String?) = Unit
+            }
+
+            val engine = LxMusicSourceEngine(httpClient, json, storage, fakeRuntime)
+            val client = NeteaseOfficialClient(httpClient, json)
+            val repo = MusicRepository(httpClient, json, engine, client)
+
+            val ccnet = LxSourceConfig.defaultCcnetSource()
+            val star = LxScriptSource(id = "custom_star", name = "星辰音源", version = "1.0.0")
+            val cfgCcnet = LxSourceConfig(
+                sources = listOf(ccnet, star),
+                activeSourceId = ccnet.id,
+                preferredQuality = AudioQuality.HIGH_320K,
+            )
+
+            val wyTrack = MusicTrack("wy:1330348068", MusicPlatform.WY, "1330348068", "起风了", "买辣椒也用券")
+            val txTrack = MusicTrack("tx:0039MnYb0qxYhV", MusicPlatform.TX, "0039MnYb0qxYhV", "晴天", "周杰伦")
+
+            val wyStream = repo.resolvePlayableUrl(wyTrack, ActiveSourceMode.LX_AGGREGATE, cfgCcnet, AudioQuality.HIGH_320K).getOrThrow()
+            assertTrue(wyStream.isFromLxPrimary)
+            assertFalse(wyStream.isOfficialDirect)
+            assertEquals("洛雪·CCNET(网易云) · 320K", wyStream.sourceLabel)
+            assertTrue(wyStream.url.contains("builtin_ccnet"))
+
+            val txStream = repo.resolvePlayableUrl(txTrack, ActiveSourceMode.LX_AGGREGATE, cfgCcnet, AudioQuality.HIGH_320K).getOrThrow()
+            assertEquals("洛雪·CCNET(QQ) · 320K", txStream.sourceLabel)
+
+            // Switch active LX source to Star and ensure cache isolates by activeSourceId + updates label!
+            val cfgStar = cfgCcnet.copy(activeSourceId = star.id, preferredQuality = AudioQuality.LOSSLESS_FLAC)
+            val starStream = repo.resolvePlayableUrl(wyTrack, ActiveSourceMode.LX_AGGREGATE, cfgStar, AudioQuality.LOSSLESS_FLAC).getOrThrow()
+            assertEquals("洛雪·星辰(网易云) · SQ", starStream.sourceLabel)
+            assertTrue(starStream.url.contains("custom_star"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lxEngine_liveFetchesDefaultCcnetScript() = runBlocking {
+        val engine = LxMusicSourceEngine(httpClient, json)
+        val res = engine.fetchRemoteScript(
+            url = LxSourceConfig.DEFAULT_CCNET_URL,
+            fallbackUrl = LxSourceConfig.DEFAULT_CCNET_FALLBACK_URL,
+        )
+        assertTrue("Expected live CCNET.js download to succeed, got: ${res.exceptionOrNull()}", res.isSuccess)
+        val (script, meta) = res.getOrThrow()
+        assertTrue("Expected CCNET.js > 100KB, got ${script.length}", script.length > 100_000)
+        assertTrue("Expected CCNET name, got ${meta.name}", meta.name.contains("CCNET", ignoreCase = true))
     }
 
     @Test

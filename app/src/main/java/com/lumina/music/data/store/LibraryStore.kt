@@ -4,8 +4,10 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lumina.music.data.lx.LxScriptStorage
 import com.lumina.music.data.model.ActiveSourceMode
 import com.lumina.music.data.model.HomeFeedSource
+import com.lumina.music.data.model.LxScriptSource
 import com.lumina.music.data.model.LxSourceConfig
 import com.lumina.music.data.model.MusicPlaylist
 import com.lumina.music.data.model.MusicTrack
@@ -90,6 +92,9 @@ class LibraryStore(
             savedHomeSource ?: if (rawSource == "QQ_MUSIC") HomeFeedSource.QQ_MUSIC else HomeFeedSource.NETEASE
         }
 
+        val rawLxConfig = decodeOrDefault(prefs[Keys.LX_CONFIG]) { LxSourceConfig() }
+        val sanitizedLxConfig = rawLxConfig.sanitized()
+
         LibrarySnapshot(
             userName = prefs[Keys.USER_NAME]?.ifBlank { "浅音听客" } ?: "浅音听客",
             customAvatarPath = prefs[Keys.CUSTOM_AVATAR].orEmpty(),
@@ -98,7 +103,7 @@ class LibraryStore(
             userPlaylists = userPlaylists,
             collectedPlaylists = decodeOrDefault(prefs[Keys.COLLECTED_PLAYLISTS]) { emptyList() },
             searchHistory = decodeOrDefault(prefs[Keys.SEARCH_HISTORY]) { emptyList() },
-            lxConfig = decodeOrDefault(prefs[Keys.LX_CONFIG]) { LxSourceConfig() },
+            lxConfig = sanitizedLxConfig,
             themeMode = theme,
             playerDarkMode = playerDarkMode,
             activeSourceMode = sourceMode,
@@ -303,9 +308,53 @@ class LibraryStore(
         }
     }
 
+    suspend fun migrateLegacyLxConfig(scriptStorage: LxScriptStorage) {
+        context.luminaDataStore.edit { prefs ->
+            val raw = prefs[Keys.LX_CONFIG] ?: return@edit
+            val decoded = decodeOrDefault(raw) { LxSourceConfig() }
+            val hadLegacyFields = decoded.customScriptContent.isNotBlank() ||
+                decoded.name.isNotBlank() ||
+                decoded.apiBaseUrl.isNotBlank() ||
+                decoded.scriptUrl.isNotBlank() ||
+                decoded.sources.any { LxSourceConfig.isLegacyHuibq(it.name, it.scriptUrl, "") }
+            if (!hadLegacyFields) return@edit
+
+            val migratedSources = decoded.sources
+                .filterNot { LxSourceConfig.isLegacyHuibq(it.name, it.scriptUrl, "") }
+                .toMutableList()
+            if (migratedSources.none { it.id == LxSourceConfig.DEFAULT_CCNET_ID }) {
+                migratedSources.add(0, LxSourceConfig.defaultCcnetSource())
+            }
+
+            var nextActiveId = decoded.activeSourceId
+            val legacyScript = decoded.customScriptContent.trim()
+            val isLegacyNonHuibq = legacyScript.length > 40 &&
+                !LxSourceConfig.isLegacyHuibq(decoded.name, decoded.scriptUrl, decoded.apiBaseUrl)
+            if (isLegacyNonHuibq) {
+                val migratedId = "custom_migrated_${UUID.randomUUID().toString().take(8)}"
+                scriptStorage.saveScript(migratedId, legacyScript)
+                migratedSources.add(
+                    LxScriptSource(
+                        id = migratedId,
+                        name = decoded.name.ifBlank { "已导入的洛雪音源" },
+                        scriptUrl = decoded.scriptUrl,
+                        addedAtMs = System.currentTimeMillis(),
+                    )
+                )
+                nextActiveId = migratedId
+            }
+
+            val cleaned = decoded.copy(
+                sources = migratedSources,
+                activeSourceId = nextActiveId,
+            ).sanitized()
+            prefs[Keys.LX_CONFIG] = json.encodeToString(cleaned)
+        }
+    }
+
     suspend fun updateLxConfig(config: LxSourceConfig) {
         context.luminaDataStore.edit { prefs ->
-            prefs[Keys.LX_CONFIG] = json.encodeToString(config)
+            prefs[Keys.LX_CONFIG] = json.encodeToString(config.sanitized())
         }
     }
 

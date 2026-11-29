@@ -4,6 +4,8 @@ import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.lumina.music.data.lx.LxMusicSourceEngine
+import com.lumina.music.data.lx.LxScriptStorage
+import com.lumina.music.data.lx.WebViewLxJsRuntime
 import com.lumina.music.data.netease.NeteaseOfficialClient
 import com.lumina.music.data.repo.MusicRepository
 import com.lumina.music.data.store.LibraryStore
@@ -32,8 +34,16 @@ class LuminaApp : Application(), ImageLoaderFactory {
             .build()
     }
 
+    val lxScriptStorage: LxScriptStorage by lazy {
+        LxScriptStorage(filesDir)
+    }
+
+    val lxJsRuntime: WebViewLxJsRuntime by lazy {
+        WebViewLxJsRuntime(applicationContext, httpClient, json)
+    }
+
     val lxEngine: LxMusicSourceEngine by lazy {
-        LxMusicSourceEngine(httpClient, json)
+        LxMusicSourceEngine(httpClient, json, lxScriptStorage, lxJsRuntime)
     }
 
     val neteaseClient: NeteaseOfficialClient by lazy {

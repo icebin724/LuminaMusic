@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -906,7 +907,10 @@ fun SettingsScreen(
     health: LxHealthResult?,
     isCheckingHealth: Boolean,
     isImporting: Boolean,
+    refreshingSourceId: String?,
+    lxCacheRevision: Int,
     importMessage: String?,
+    cacheSummaryProvider: (String) -> String,
     onBack: () -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onSelectSourceMode: (ActiveSourceMode) -> Unit,
@@ -915,18 +919,20 @@ fun SettingsScreen(
     onSyncNetease: () -> Unit,
     onLogoutNetease: () -> Unit,
     onCheckHealth: () -> Unit,
+    onSelectLxSource: (String) -> Unit,
+    onRefreshLxSource: (String) -> Unit,
+    onDeleteLxSource: (String) -> Unit,
     onImportUrl: (String) -> Unit,
-    onSaveApiConfig: (String, String) -> Unit,
+    onRequestPickLocalScript: () -> Unit,
+    onRestoreDefaultCcnet: () -> Unit,
     onToggleLxPrimary: (Boolean) -> Unit,
     onToggleSmartBackup: (Boolean) -> Unit,
     onTogglePauseOnError: (Boolean) -> Unit,
     onSelectQuality: (AudioQuality) -> Unit,
-    onResetDefault: () -> Unit,
 ) {
     val colors = LocalLuminaColors.current
-    var scriptUrlInput by remember(config.scriptUrl) { mutableStateOf(config.scriptUrl) }
-    var apiBaseInput by remember(config.apiBaseUrl) { mutableStateOf(config.apiBaseUrl) }
-    var apiKeyInput by remember(config.apiKey) { mutableStateOf(config.apiKey) }
+    var scriptUrlInput by remember { mutableStateOf("") }
+    val activeLxSource = config.activeSource()
 
     LazyColumn(
         modifier = Modifier
@@ -1027,8 +1033,13 @@ fun SettingsScreen(
                                     color = if (selected) colors.accent else colors.inkPrimary,
                                 )
                                 Spacer(Modifier.height(2.dp))
+                                val modeDesc = if (mode == ActiveSourceMode.LX_AGGREGATE && activeLxSource != null) {
+                                    "优先通过「${activeLxSource.name}」解析全平台曲库，播放页顶部会明确标注当前洛雪音源与平台"
+                                } else {
+                                    mode.description
+                                }
                                 Text(
-                                    text = mode.description,
+                                    text = modeDesc,
                                     fontSize = 11.5.sp,
                                     color = colors.inkSecondary,
                                     lineHeight = 16.sp,
@@ -1306,9 +1317,9 @@ fun SettingsScreen(
             }
         }
 
-        // Card 5: Huibq/keep-alive LX Source Health & Custom JS Import
+        // Card 5: Multi-Source LX Music Custom Script Manager (Default CCNET-quiet + User Custom Sources)
         item {
-            SettingsCard(title = "洛雪音源管理 (Huibq/keep-alive)") {
+            SettingsCard(title = "洛雪自定义音源管理") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1316,14 +1327,14 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${config.name}  ${config.version}",
-                            fontSize = 15.sp,
+                            text = "已配置音源 (${config.sources.size})",
+                            fontSize = 14.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "github.com/Huibq/keep-alive",
-                            fontSize = 12.sp,
+                            text = "轻触下方音源即可自由切换，支持导入任意 .js 脚本",
+                            fontSize = 11.5.sp,
                             color = colors.inkSecondary,
                         )
                     }
@@ -1351,7 +1362,7 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "检测连通性",
+                            text = "检测当前源",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.inkPrimary,
@@ -1394,10 +1405,155 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(12.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    config.sources.forEach { src ->
+                        val isSelected = src.id == config.activeSourceId
+                        val isRefreshingThis = refreshingSourceId == src.id
+                        val cacheLabel = remember(src.id, lxCacheRevision) { cacheSummaryProvider(src.id) }
+                        val platformsText = src.supportedSources.joinToString("/") { it.uppercase() }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (isSelected) colors.accentSoft else colors.canvas)
+                                .liquidSpringClick(pressedScale = 0.98f) { onSelectLxSource(src.id) }
+                                .padding(horizontal = 13.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                contentDescription = null,
+                                tint = if (isSelected) colors.accent else colors.inkTertiary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = src.name,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSelected) colors.accent else colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (src.version.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(colors.surfaceSoft)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = src.version,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.inkSecondary,
+                                            )
+                                        }
+                                    }
+                                    if (src.isBuiltInDefault) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(if (isSelected) colors.accent.copy(alpha = 0.14f) else colors.surfaceSoft)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = "默认",
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) colors.accent else colors.inkSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (src.description.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = src.description,
+                                        fontSize = 11.5.sp,
+                                        color = colors.inkSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        lineHeight = 15.sp,
+                                    )
+                                }
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = "$cacheLabel · $platformsText",
+                                    fontSize = 10.5.sp,
+                                    color = colors.inkTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            if (src.scriptUrl.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .liquidSpringClick(enabled = !isRefreshingThis) { onRefreshLxSource(src.id) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isRefreshingThis) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.inkPrimary,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Sync,
+                                            contentDescription = "更新脚本",
+                                            tint = colors.inkSecondary,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (config.sources.size > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .liquidSpringClick { onDeleteLxSource(src.id) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除音源",
+                                        tint = colors.inkTertiary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+                Spacer(Modifier.height(12.dp))
+
+                Text(
+                    text = "添加其他洛雪音源",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                )
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = scriptUrlInput,
                     onValueChange = { scriptUrlInput = it },
-                    label = { Text("在线导入 LX 音源脚本 (.js)", fontSize = 12.sp) },
+                    placeholder = { Text("粘贴洛雪音源 .js 链接 (https://...)", fontSize = 12.sp, color = colors.inkTertiary) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1416,7 +1572,13 @@ fun SettingsScreen(
                             .height(40.dp)
                             .clip(RoundedCornerShape(20.dp))
                             .background(colors.primaryButtonBg)
-                            .liquidSpringClick(enabled = !isImporting) { onImportUrl(scriptUrlInput) },
+                            .liquidSpringClick(enabled = !isImporting && scriptUrlInput.isNotBlank()) {
+                                val target = scriptUrlInput.trim()
+                                if (target.isNotBlank()) {
+                                    onImportUrl(target)
+                                    scriptUrlInput = ""
+                                }
+                            },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center,
                     ) {
@@ -1436,23 +1598,31 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (isImporting) "导入中..." else "拉取并载入脚本",
+                            text = if (isImporting) "导入中..." else "导入在线音源",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.primaryButtonFg,
                         )
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
                             .height(40.dp)
                             .clip(RoundedCornerShape(20.dp))
                             .background(colors.canvas)
-                            .liquidSpringClick(onClick = onResetDefault)
+                            .liquidSpringClick(enabled = !isImporting, onClick = onRequestPickLocalScript)
                             .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "恢复默认",
+                            text = "本地 .js",
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.inkPrimary,
@@ -1464,52 +1634,24 @@ fun SettingsScreen(
                     Text(text = importMessage, fontSize = 12.sp, color = colors.accent)
                 }
 
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = apiBaseInput,
-                    onValueChange = { apiBaseInput = it },
-                    label = { Text("API Base URL", fontSize = 12.sp) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.inkPrimary,
-                        unfocusedBorderColor = colors.divider,
-                        focusedTextColor = colors.inkPrimary,
-                        unfocusedTextColor = colors.inkPrimary,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = apiKeyInput,
-                    onValueChange = { apiKeyInput = it },
-                    label = { Text("X-Request-Key", fontSize = 12.sp) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.inkPrimary,
-                        unfocusedBorderColor = colors.divider,
-                        focusedTextColor = colors.inkPrimary,
-                        unfocusedTextColor = colors.inkPrimary,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(colors.canvas)
-                        .liquidSpringClick { onSaveApiConfig(apiBaseInput, apiKeyInput) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "保存自定义节点并检测",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.inkPrimary,
-                    )
+                if (config.sources.none { it.id == LxSourceConfig.DEFAULT_CCNET_ID }) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(colors.canvas)
+                            .liquidSpringClick(onClick = onRestoreDefaultCcnet),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "恢复默认 CCNET-quiet 音源",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                        )
+                    }
                 }
             }
         }

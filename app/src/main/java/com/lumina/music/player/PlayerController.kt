@@ -85,10 +85,61 @@ class PlayerController(
                 if (snap.neteaseAccount.isLoggedIn) {
                     repository.neteaseClient.applyAccount(snap.neteaseAccount)
                 }
+                if (_state.value.currentTrack == null) {
+                    _state.update { it.copy(activeSourceLabel = idleSourceLabel(snap.activeSourceMode, snap.lxConfig)) }
+                }
             }
         }
         connectToService()
         startPositionTicker()
+    }
+
+    private fun idleSourceLabel(mode: ActiveSourceMode, config: LxSourceConfig): String = when (mode) {
+        ActiveSourceMode.NETEASE -> if (repository.neteaseClient.hasLogin()) "网易云官方" else "网易云音乐"
+        ActiveSourceMode.LX_AGGREGATE -> {
+            val shortName = config.activeSource()?.shortDisplayName ?: "聚合"
+            "洛雪·$shortName"
+        }
+    }
+
+    private fun pendingSourceLabel(mode: ActiveSourceMode, config: LxSourceConfig): String = when (mode) {
+        ActiveSourceMode.NETEASE -> if (repository.neteaseClient.hasLogin()) "网易云官方 · 解析中" else "网易云直连 · 解析中"
+        ActiveSourceMode.LX_AGGREGATE -> {
+            val shortName = config.activeSource()?.shortDisplayName ?: "聚合"
+            "洛雪·$shortName · 解析中"
+        }
+    }
+
+    /**
+     * Immediately applies an audio source or LX script switch to the live playback kernel:
+     * invalidates cached streams and seamlessly re-resolves the currently loaded track at its exact timestamp
+     * (preserving play/pause state) so both the underlying stream AND top source badge switch immediately.
+     */
+    fun onAudioSourceChanged(newMode: ActiveSourceMode, newConfig: LxSourceConfig) {
+        latestSourceMode = newMode
+        latestLxConfig = newConfig
+        repository.clearAllStreamCache()
+        prefetchJob?.cancel()
+
+        val st = _state.value
+        val current = st.currentTrack
+        if (current == null) {
+            _state.update { it.copy(activeSourceLabel = idleSourceLabel(newMode, newConfig)) }
+            return
+        }
+        val wasPlaying = mediaController?.isPlaying == true || st.isPlaying
+        val resumePos = maxOf(
+            mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+            st.positionMs.coerceAtLeast(0L),
+        )
+        playTrack(
+            track = current,
+            newQueue = st.queue,
+            userInitiated = true,
+            startPositionMs = resumePos,
+            autoPlay = wasPlaying,
+            forceFresh = true,
+        )
     }
 
     private fun connectToService() {
@@ -236,10 +287,13 @@ class PlayerController(
         overrideQuality: AudioQuality? = null,
         userInitiated: Boolean = true,
         startPositionMs: Long = 0L,
+        autoPlay: Boolean = true,
+        forceFresh: Boolean = false,
     ) {
         // Cancel previous jobs and halt previous track IMMEDIATELY for snappy zero-lag transitions
+        val isSameTrack = _state.value.currentTrack?.id == track.id
         resolveJob?.cancel()
-        lyricJob?.cancel()
+        if (!isSameTrack) lyricJob?.cancel()
         prefetchJob?.cancel()
         recoveryJob?.cancel()
         userPaused = false
@@ -257,6 +311,7 @@ class PlayerController(
             else -> listOf(track) + _state.value.queue
         }
         val idx = updatedQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        val pendingLabel = pendingSourceLabel(latestSourceMode, latestLxConfig)
 
         _state.update {
             it.copy(
@@ -266,26 +321,35 @@ class PlayerController(
                 isPlaying = false,
                 isBuffering = true,
                 positionMs = startPositionMs,
-                durationMs = track.durationMs,
+                durationMs = if (isSameTrack && it.durationMs > 0L) it.durationMs else track.durationMs,
+                activeSourceLabel = pendingLabel,
                 activeQualityBadge = (overrideQuality ?: latestLxConfig.preferredQuality).badge,
                 statusBanner = null,
-                lyrics = emptyList(),
-                isLoadingLyrics = true,
+                lyrics = if (isSameTrack) it.lyrics else emptyList(),
+                isLoadingLyrics = if (isSameTrack) it.isLoadingLyrics else true,
             )
         }
 
-        scope.launch { libraryStore.recordRecent(track) }
+        if (!isSameTrack) {
+            scope.launch { libraryStore.recordRecent(track) }
 
-        lyricJob = scope.launch {
-            val loadedLyrics = runCatching { repository.fetchLyrics(track) }.getOrDefault(emptyList())
-            if (_state.value.currentTrack?.id == track.id) {
-                _state.update { it.copy(lyrics = loadedLyrics, isLoadingLyrics = false) }
+            lyricJob = scope.launch {
+                val loadedLyrics = runCatching { repository.fetchLyrics(track) }.getOrDefault(emptyList())
+                if (_state.value.currentTrack?.id == track.id) {
+                    _state.update { it.copy(lyrics = loadedLyrics, isLoadingLyrics = false) }
+                }
             }
         }
 
         resolveJob = scope.launch {
             val quality = overrideQuality ?: latestLxConfig.preferredQuality
-            var result = repository.resolvePlayableUrl(track, latestSourceMode, latestLxConfig, quality)
+            var result = repository.resolvePlayableUrl(
+                track = track,
+                sourceMode = latestSourceMode,
+                config = latestLxConfig,
+                quality = quality,
+                forceFresh = forceFresh,
+            )
             if (result.isFailure && !userPaused && _state.value.currentTrack?.id == track.id && latestLxConfig.autoRecoverPlayback) {
                 delay(900L)
                 if (!userPaused && _state.value.currentTrack?.id == track.id) {
@@ -309,12 +373,12 @@ class PlayerController(
                         statusBanner = null,
                     )
                 }
-                playResolvedStream(track, stream.url, startPositionMs = startPositionMs)
+                playResolvedStream(track, stream.url, startPositionMs = startPositionMs, autoPlay = autoPlay)
             }.onFailure { err ->
                 consecutiveTrackFailures++
                 val qSize = _state.value.queue.size
                 val maxConsecutive = minOf(qSize.coerceAtLeast(1), 5)
-                if (!userInitiated && latestLxConfig.autoRecoverPlayback && qSize > 1 && consecutiveTrackFailures < maxConsecutive) {
+                if (!userInitiated && autoPlay && latestLxConfig.autoRecoverPlayback && qSize > 1 && consecutiveTrackFailures < maxConsecutive) {
                     delay(700L)
                     if (!userPaused) {
                         skipNext(userInitiated = false)
@@ -324,6 +388,7 @@ class PlayerController(
                         it.copy(
                             isPlaying = false,
                             isBuffering = false,
+                            activeSourceLabel = idleSourceLabel(latestSourceMode, latestLxConfig),
                             statusBanner = err.message ?: "暂时无法获取该曲目音频流",
                         )
                     }
@@ -347,13 +412,18 @@ class PlayerController(
         }
     }
 
-    private fun playResolvedStream(track: MusicTrack, url: String, startPositionMs: Long = 0L) {
+    private fun playResolvedStream(
+        track: MusicTrack,
+        url: String,
+        startPositionMs: Long = 0L,
+        autoPlay: Boolean = true,
+    ) {
         if (userPaused) return
         val ctrl = mediaController ?: run {
             scope.launch {
                 delay(300)
                 if (!userPaused && _state.value.currentTrack?.id == track.id) {
-                    mediaController?.let { playResolvedStream(track, url, startPositionMs) }
+                    mediaController?.let { playResolvedStream(track, url, startPositionMs, autoPlay) }
                 }
             }
             return
@@ -381,12 +451,22 @@ class PlayerController(
             ctrl.setMediaItem(mediaItem)
         }
         ctrl.prepare()
-        ctrl.play()
+        if (autoPlay) {
+            ctrl.play()
+        } else {
+            userPaused = true
+            ctrl.pause()
+            _state.update { it.copy(isPlaying = false, isBuffering = false) }
+        }
     }
 
     fun togglePlayPause() {
         val ctrl = mediaController
         val track = _state.value.currentTrack ?: return
+        if (resolveJob?.isActive == true) {
+            playTrack(track, _state.value.queue, startPositionMs = _state.value.positionMs, autoPlay = true)
+            return
+        }
         if (ctrl == null) {
             playTrack(track, startPositionMs = _state.value.positionMs)
             return

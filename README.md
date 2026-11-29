@@ -7,7 +7,7 @@
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-141518?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-FA2D48?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
-[![Release](https://img.shields.io/badge/Release-v2.2.2-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.3.0-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-6E737D?style=flat-square)](LICENSE)
 
 [立即下载 APK](https://github.com/icebin724/LuminaMusic/releases/latest) · [界面预览](#-界面预览) · [核心特性](#-核心特性) · [本地构建](#-本地编译构建)
@@ -81,12 +81,12 @@
 - **云端曲库同步**：自动同步头像、昵称、VIP 标识、每日推荐 30 首、私人漫游 FM、「我喜欢的音乐」、自建歌单与收藏歌单，完整保留歌单自建封面，红心收藏双向同步。
 - **网易云歌曲评论区**：在网易云主音源模式下，播放页可直接进入歌曲评论区，支持查看精彩热评与最新评论、分页加载、点赞、回复及发表评论。
 
-### 🔌 洛雪音源引擎 & 零卡顿极速播放管道
+### 🔌 洛雪多音源引擎 & 零卡顿极速播放管道
 - **音源与推荐曲库解耦**：
-  - **主音源选择**：支持在「网易云音乐」与「洛雪多源聚合」间自由切换；
+  - **主音源选择**：支持在「网易云音乐」与「洛雪多源聚合」间自由切换；播放页顶部药丸实时区分标注真实解析内核（如 `网易云官方 · SQ` vs `洛雪·CCNET(网易云) · 320K` / `洛雪·CCNET(QQ) · 320K`），切换后原位无缝生效；
   - **主页推荐曲库**：未登录网易云时默认采用免登录「QQ 音乐曲库」，登录网易云后可在 QQ / 网易云之间自由切换。
-- **内置 Rhino JS 沙箱**：完整兼容 `Huibq/keep-alive` REST 协议及第三方洛雪音乐自定义音源 `.js` 脚本（`globalThis.lx`），支持在线导入、节点健康检测与防封 IP 保护策略。
-- **极速切歌与后台/锁屏防断流**：失效节点自动熔断 10 分钟 0ms 跳过；自动识别 30s VIP 试听片段并触发多源并发竞速解锁；开启 `WAKE_MODE_NETWORK` 唤醒锁与 3 分钟音频大缓冲池，后台/锁屏遇链接过期或网络波动自动原位刷新续播；起播后静默预加载下一首音频直链与双语歌词。
+- **WebView V8 洛雪自定义音源运行时**：完整对齐 `lx-music-mobile` `globalThis.lx` 协议（含现代 ES2024+ `async/await` 与 `AES/RSA/MD5/Zlib` 原生加解密桥接），默认预置 `CCNET-quiet` 多源聚合脚本并支持导入任意在线链接或本地 `.js` 洛雪音源，在设置页一键切换、更新与删除。
+- **极速切歌与后台/锁屏防断流**：自动识别 30s VIP 试听片段并触发多源并发竞速解锁；开启 `WAKE_MODE_NETWORK` 唤醒锁与 3 分钟音频大缓冲池，后台/锁屏遇链接过期或网络波动自动原位刷新续播；起播后静默预加载下一首音频直链与双语歌词。
 
 ### 🎧 沉浸播放与曲库管理
 - **Media3 后台播放**：基于 `ExoPlayer` + `MediaSessionService`，完整支持后台播放、锁屏与通知栏播控。
@@ -98,7 +98,7 @@
 
 ## 📦 下载与安装
 
-前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.2.2.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
+前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.3.0.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
 
 > 首次安装未知来源应用时，请在系统提示中允许安装。后续同签名版本可直接覆盖更新，保留本地配置与歌单数据。
 
@@ -110,8 +110,8 @@
 - **液态玻璃模糊**：`dev.chrisbanes.haze:haze:1.5.4`
 - **音频播放**：AndroidX Media3 (`ExoPlayer` + `MediaSessionService` + `OkHttpDataSource`)
 - **网络与序列化**：OkHttp 4.12.0、`kotlinx.serialization`、Coil 2.7.0、AndroidX Palette
-- **脚本引擎与二维码**：Mozilla Rhino 1.7.15（LX 自定义音源沙箱）、ZXing Core 3.5.3
-- **持久化**：AndroidX DataStore Preferences
+- **脚本引擎与二维码**：Android WebView Chromium V8（现代 LX `.js` 自定义音源沙箱）+ Mozilla Rhino 1.7.15、ZXing Core 3.5.3
+- **持久化**：AndroidX DataStore Preferences + 独立本地脚本磁盘缓存
 
 ```text
 app/src/main/java/com/lumina/music/
@@ -120,11 +120,14 @@ app/src/main/java/com/lumina/music/
 ├── data/
 │   ├── model/MusicModels.kt          # 主题、音源、推荐曲库、歌曲、歌单与评论模型
 │   ├── lyrics/LrcParser.kt           # 双语 LRC 歌词解析与二分时间轴匹配
-│   ├── lx/LxMusicSourceEngine.kt     # 洛雪 REST 协议与 Rhino JS 沙箱引擎
+│   ├── lx/WebViewLxJsRuntime.kt      # Chromium V8 无头洛雪 `.js` 运行时与原生桥接
+│   ├── lx/LxCryptoUtils.kt           # AES / RSA / MD5 / Zlib 加解密桥接实现
+│   ├── lx/LxScriptStorage.kt         # 多音源 `.js` 脚本本地磁盘缓存管理
+│   ├── lx/LxMusicSourceEngine.kt     # 洛雪多音源引擎与健康检测
 │   ├── netease/NeteaseCrypto.kt      # 纯 Kotlin WEAPI / EAPI 加密实现
 │   ├── netease/NeteaseOfficialClient.kt # 网易云登录、同步、推荐、直连播放与评论客户端
-│   ├── repo/MusicRepository.kt       # 多平台发现、真刷新、熔断器、并发竞速与预加载
-│   └── store/LibraryStore.kt         # DataStore 持久化存储
+│   ├── repo/MusicRepository.kt       # 多平台发现、真刷新、音频内核路由、并发竞速与预加载
+│   └── store/LibraryStore.kt         # DataStore 持久化存储与旧配置自动迁移
 ├── player/
 │   ├── LuminaPlaybackService.kt      # Media3 后台播放服务
 │   └── PlayerController.kt           # 播放队列、预加载、定时关闭与切歌调度
@@ -170,7 +173,7 @@ cp keystore.properties.example keystore.properties
 ## 🙏 致谢与免责声明
 
 ### 致谢
-- 洛雪音乐自定义音源协议参考：[Huibq/keep-alive](https://github.com/Huibq/keep-alive)
+- 洛雪音乐自定义音源协议参考：[lyswhut/lx-music-mobile](https://github.com/lyswhut/lx-music-mobile)
 - 液态玻璃实时模糊库：[chrisbanes/haze](https://github.com/chrisbanes/haze)
 - 媒体播放框架：[AndroidX Media3](https://github.com/androidx/media)
 

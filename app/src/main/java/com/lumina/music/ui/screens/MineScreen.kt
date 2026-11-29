@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lumina.music.data.model.ActiveSourceMode
 import com.lumina.music.data.model.MusicPlaylist
 import com.lumina.music.data.netease.NeteaseUserLibrary
 import com.lumina.music.data.store.LibrarySnapshot
@@ -317,9 +318,14 @@ fun MineScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(2.dp))
+                        val activeSourceDisplay = if (library.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                            "洛雪 · ${library.lxConfig.activeSource()?.shortDisplayName ?: "多源聚合"}"
+                        } else {
+                            library.activeSourceMode.title
+                        }
                         Text(
                             text = if (account.isLoggedIn) {
-                                "当前音源：${library.activeSourceMode.title} · 轻触切换音源或外观"
+                                "当前音源：$activeSourceDisplay · 轻触切换音源或外观"
                             } else {
                                 "同步每日推荐、我喜欢的歌单，畅享丝滑直连听歌"
                             },

@@ -2,14 +2,17 @@ package com.lumina.music.ui
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lumina.music.LuminaApp
+import com.lumina.music.data.lx.LxMusicSourceEngine
 import com.lumina.music.data.model.ActiveSourceMode
 import com.lumina.music.data.model.AudioQuality
 import com.lumina.music.data.model.HomeFeed
 import com.lumina.music.data.model.HomeFeedSource
 import com.lumina.music.data.model.LxHealthResult
+import com.lumina.music.data.model.LxScriptSource
 import com.lumina.music.data.model.LxSourceConfig
 import com.lumina.music.data.model.MusicPlatform
 import com.lumina.music.data.model.MusicPlaylist
@@ -34,6 +37,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 sealed interface AppOverlay {
     data object None : AppOverlay
@@ -153,6 +157,12 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     private val _isImportingScript = MutableStateFlow(false)
     val isImportingScript: StateFlow<Boolean> = _isImportingScript.asStateFlow()
 
+    private val _refreshingLxSourceId = MutableStateFlow<String?>(null)
+    val refreshingLxSourceId: StateFlow<String?> = _refreshingLxSourceId.asStateFlow()
+
+    private val _lxCacheRevision = MutableStateFlow(0)
+    val lxCacheRevision: StateFlow<Int> = _lxCacheRevision.asStateFlow()
+
     private val _qrState = MutableStateFlow(NeteaseQrUiState())
     val qrState: StateFlow<NeteaseQrUiState> = _qrState.asStateFlow()
 
@@ -173,12 +183,22 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch {
             libraryStore.removeLegacyStarterPlaylists()
+            libraryStore.migrateLegacyLxConfig(app.lxScriptStorage)
             val initial = libraryStore.snapshotFlow.first()
             if (initial.neteaseAccount.isLoggedIn) {
                 repository.neteaseClient.applyAccount(initial.neteaseAccount)
                 syncNeteaseLibrary(initial.neteaseAccount.userId)
             }
             loadHomeFeed(initial.homeFeedSource)
+            // Silently cache & warm up the active LX source (e.g. CCNET-quiet) so switching to LX is instant
+            initial.lxConfig.activeSource()?.let { activeLx ->
+                launch {
+                    val res = repository.lxEngine.warmUpSource(activeLx)
+                    if (res.isSuccess) {
+                        _lxCacheRevision.update { it + 1 }
+                    }
+                }
+            }
         }
     }
 
@@ -266,9 +286,24 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun switchActiveSourceMode(mode: ActiveSourceMode) {
         viewModelScope.launch {
+            val currentCfg = libraryState.value.lxConfig
             libraryStore.setActiveSourceMode(mode)
+            repository.clearAllStreamCache()
+            repository.resetLxCircuitBreaker()
             _searchState.update { it.copy(selectedPlatform = null) }
-            showToast("已切换主音源：${mode.title}")
+            playerController.onAudioSourceChanged(mode, currentCfg)
+            if (mode == ActiveSourceMode.LX_AGGREGATE) {
+                val activeLx = currentCfg.activeSource()
+                showToast("已切换主音源：洛雪 · ${activeLx?.name ?: "多源聚合"}")
+                if (activeLx != null) {
+                    launch {
+                        repository.lxEngine.warmUpSource(activeLx)
+                        _lxCacheRevision.update { it + 1 }
+                    }
+                }
+            } else {
+                showToast("已切换主音源：${mode.title}")
+            }
         }
     }
 
@@ -364,6 +399,8 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                 libraryStore.saveNeteaseAccount(account)
                 libraryStore.setActiveSourceMode(ActiveSourceMode.NETEASE)
                 libraryStore.setHomeFeedSource(HomeFeedSource.NETEASE)
+                repository.clearAllStreamCache()
+                playerController.onAudioSourceChanged(ActiveSourceMode.NETEASE, libraryState.value.lxConfig)
                 _loginBusy.value = false
                 _overlay.value = AppOverlay.None
                 showToast("欢迎回来，${account.nickname}！已切换至网易云音乐")
@@ -970,20 +1007,49 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
 
     // ===================================== LX SOURCE MANAGER =====================================
 
-    fun checkLxHealth(configOverride: LxSourceConfig? = null) {
+    fun getLxCacheSummary(sourceId: String): String {
+        val bytes = repository.lxEngine.cachedSizeBytes(sourceId)
+        return if (bytes > 40L) "已缓存 · ${LxMusicSourceEngine.formatScriptSize(bytes)}" else "首次使用自动拉取"
+    }
+
+    fun checkLxHealth(configOverride: LxSourceConfig? = null, forceRedownload: Boolean = false) {
         viewModelScope.launch {
             _isCheckingHealth.value = true
             val cfg = configOverride ?: libraryState.value.lxConfig
-            _lxHealth.value = repository.checkLxHealth(cfg)
+            val result = repository.checkLxHealth(cfg, forceRedownload = forceRedownload)
+            _lxHealth.value = result
+            _lxCacheRevision.update { it + 1 }
             _isCheckingHealth.value = false
         }
     }
 
     fun updateLxConfig(transform: (LxSourceConfig) -> LxSourceConfig) {
         viewModelScope.launch {
-            val updated = transform(libraryState.value.lxConfig)
+            val updated = transform(libraryState.value.lxConfig).sanitized()
             libraryStore.updateLxConfig(updated)
             repository.resetLxCircuitBreaker()
+        }
+    }
+
+    fun selectLxSource(sourceId: String) {
+        viewModelScope.launch {
+            val currentCfg = libraryState.value.lxConfig
+            val target = currentCfg.sources.firstOrNull { it.id == sourceId } ?: return@launch
+            if (currentCfg.activeSourceId == sourceId) {
+                checkLxHealth(currentCfg)
+                return@launch
+            }
+            val updated = currentCfg.copy(activeSourceId = sourceId).sanitized()
+            libraryStore.updateLxConfig(updated)
+            repository.lxEngine.invalidateRuntime()
+            repository.clearAllStreamCache()
+            repository.resetLxCircuitBreaker()
+            _lxImportMessage.value = null
+            showToast("已切换洛雪音源：${target.name}")
+            if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updated)
+            }
+            checkLxHealth(updated)
         }
     }
 
@@ -993,20 +1059,46 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _isImportingScript.value = true
             _lxImportMessage.value = null
-            val result = repository.lxEngine.fetchRemoteScript(trimmed)
+            val fallback = if (trimmed == LxSourceConfig.DEFAULT_CCNET_URL) LxSourceConfig.DEFAULT_CCNET_FALLBACK_URL else ""
+            val result = repository.lxEngine.fetchRemoteScript(trimmed, fallbackUrl = fallback)
             result.onSuccess { (script, meta) ->
-                val updated = libraryState.value.lxConfig.copy(
+                val cur = libraryState.value.lxConfig
+                val existing = cur.sources.firstOrNull {
+                    it.scriptUrl.equals(trimmed, ignoreCase = true) ||
+                        (trimmed == LxSourceConfig.DEFAULT_CCNET_URL && it.id == LxSourceConfig.DEFAULT_CCNET_ID)
+                }
+                val entryId = existing?.id ?: "custom_${UUID.randomUUID().toString().take(8)}"
+                val entry = LxScriptSource(
+                    id = entryId,
                     name = meta.name,
-                    author = meta.author,
+                    description = meta.description.ifBlank { "在线导入的洛雪自定义音源" },
                     version = meta.version,
+                    author = meta.author,
+                    homepage = meta.homepage,
                     scriptUrl = trimmed,
-                    apiBaseUrl = meta.detectedApiUrl ?: libraryState.value.lxConfig.apiBaseUrl,
-                    apiKey = meta.detectedApiKey ?: libraryState.value.lxConfig.apiKey,
-                    customScriptContent = script,
+                    fallbackScriptUrl = fallback.ifBlank { existing?.fallbackScriptUrl.orEmpty() },
+                    supportedSources = meta.supportedSources,
+                    isBuiltInDefault = existing?.isBuiltInDefault == true,
+                    addedAtMs = System.currentTimeMillis(),
                 )
+                repository.lxEngine.saveLocalScript(entryId, script)
+                val nextSources = if (existing != null) {
+                    cur.sources.map { if (it.id == entryId) entry else it }
+                } else {
+                    cur.sources + entry
+                }
+                val updated = cur.copy(
+                    sources = nextSources,
+                    activeSourceId = entryId,
+                ).sanitized()
                 libraryStore.updateLxConfig(updated)
+                repository.clearAllStreamCache()
                 repository.resetLxCircuitBreaker()
-                _lxImportMessage.value = "成功导入「${meta.name} ${meta.version}」(支持: ${meta.supportedSources.joinToString("/")})"
+                _lxCacheRevision.update { it + 1 }
+                _lxImportMessage.value = "成功导入并启用「${meta.name} ${meta.version}」"
+                if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                    playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updated)
+                }
                 checkLxHealth(updated)
             }.onFailure { err ->
                 _lxImportMessage.value = "导入失败：${err.message ?: "请检查链接是否可访问"}"
@@ -1015,13 +1107,157 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun resetHuibqDefault() {
+    fun importLxScriptFromLocalUri(uri: Uri) {
         viewModelScope.launch {
-            val def = LxSourceConfig()
-            libraryStore.updateLxConfig(def)
+            _isImportingScript.value = true
+            _lxImportMessage.value = null
+            val readResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    var fileName = "本地洛雪音源"
+                    app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                fileName = cursor.getString(idx).orEmpty().removeSuffix(".js").ifBlank { fileName }
+                            }
+                        }
+                    }
+                    val text = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("无法读取所选文件")
+                    repository.lxEngine.validateScriptText(text).getOrThrow()
+                    val meta = repository.lxEngine.parseScriptMetadata(text, fallbackName = fileName)
+                    text to meta
+                }
+            }
+            readResult.onSuccess { (script, meta) ->
+                val cur = libraryState.value.lxConfig
+                val entryId = "local_${UUID.randomUUID().toString().take(8)}"
+                val entry = LxScriptSource(
+                    id = entryId,
+                    name = meta.name,
+                    description = meta.description.ifBlank { "本地导入的洛雪 (.js) 音源" },
+                    version = meta.version,
+                    author = meta.author,
+                    homepage = meta.homepage,
+                    scriptUrl = "",
+                    supportedSources = meta.supportedSources,
+                    isBuiltInDefault = false,
+                    addedAtMs = System.currentTimeMillis(),
+                )
+                repository.lxEngine.saveLocalScript(entryId, script)
+                val updated = cur.copy(
+                    sources = cur.sources + entry,
+                    activeSourceId = entryId,
+                ).sanitized()
+                libraryStore.updateLxConfig(updated)
+                repository.clearAllStreamCache()
+                repository.resetLxCircuitBreaker()
+                _lxCacheRevision.update { it + 1 }
+                _lxImportMessage.value = "已导入本地音源「${meta.name} ${meta.version}」并设为当前音源"
+                if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                    playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updated)
+                }
+                checkLxHealth(updated)
+            }.onFailure { err ->
+                _lxImportMessage.value = "本地导入失败：${err.message ?: "请确认选择的是有效的 .js 音源文件"}"
+            }
+            _isImportingScript.value = false
+        }
+    }
+
+    fun refreshLxSource(sourceId: String) {
+        viewModelScope.launch {
+            val cur = libraryState.value.lxConfig
+            val target = cur.sources.firstOrNull { it.id == sourceId } ?: return@launch
+            if (target.scriptUrl.isBlank()) {
+                showToast("本地文件音源无需在线拉取，请重新导入更新")
+                return@launch
+            }
+            _refreshingLxSourceId.value = sourceId
+            val res = repository.lxEngine.ensureScriptText(target, forceRedownload = true)
+            res.onSuccess { (_, meta) ->
+                val updatedEntry = if (meta != null) {
+                    target.copy(
+                        name = meta.name,
+                        description = meta.description.ifBlank { target.description },
+                        version = meta.version,
+                        author = meta.author,
+                        supportedSources = meta.supportedSources,
+                    )
+                } else target
+                val updatedCfg = cur.copy(
+                    sources = cur.sources.map { if (it.id == sourceId) updatedEntry else it },
+                ).sanitized()
+                libraryStore.updateLxConfig(updatedCfg)
+                repository.clearAllStreamCache()
+                repository.resetLxCircuitBreaker()
+                _lxCacheRevision.update { it + 1 }
+                showToast("已更新「${updatedEntry.name} ${updatedEntry.version}」")
+                if (updatedCfg.activeSourceId == sourceId) {
+                    checkLxHealth(updatedCfg)
+                    if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                        playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updatedCfg)
+                    }
+                }
+            }.onFailure { err ->
+                showToast("更新失败：${err.message ?: "请检查网络"}")
+            }
+            _refreshingLxSourceId.value = null
+        }
+    }
+
+    fun deleteLxSource(sourceId: String) {
+        viewModelScope.launch {
+            val cur = libraryState.value.lxConfig
+            if (cur.sources.size <= 1) {
+                showToast("请至少保留一个可用洛雪音源")
+                return@launch
+            }
+            val target = cur.sources.firstOrNull { it.id == sourceId } ?: return@launch
+            repository.lxEngine.deleteLocalScript(sourceId)
+            val remaining = cur.sources.filterNot { it.id == sourceId }
+            val wasActive = cur.activeSourceId == sourceId
+            val nextActiveId = if (wasActive) remaining.first().id else cur.activeSourceId
+            val updated = cur.copy(
+                sources = remaining,
+                activeSourceId = nextActiveId,
+            ).sanitized()
+            libraryStore.updateLxConfig(updated)
+            repository.clearAllStreamCache()
             repository.resetLxCircuitBreaker()
-            _lxImportMessage.value = "已恢复 Huibq/keep-alive 官方默认配置"
-            checkLxHealth(def)
+            _lxCacheRevision.update { it + 1 }
+            showToast("已移除音源「${target.name}」")
+            if (wasActive) {
+                checkLxHealth(updated)
+                if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                    playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updated)
+                }
+            }
+        }
+    }
+
+    fun restoreDefaultCcnetSource() {
+        viewModelScope.launch {
+            val cur = libraryState.value.lxConfig
+            val ccnet = LxSourceConfig.defaultCcnetSource()
+            val merged = if (cur.sources.any { it.id == LxSourceConfig.DEFAULT_CCNET_ID }) {
+                cur.sources.map { if (it.id == LxSourceConfig.DEFAULT_CCNET_ID) ccnet else it }
+            } else {
+                listOf(ccnet) + cur.sources
+            }
+            val updated = cur.copy(
+                sources = merged,
+                activeSourceId = LxSourceConfig.DEFAULT_CCNET_ID,
+            ).sanitized()
+            libraryStore.updateLxConfig(updated)
+            repository.lxEngine.invalidateRuntime()
+            repository.clearAllStreamCache()
+            repository.resetLxCircuitBreaker()
+            _lxImportMessage.value = "已恢复并切换至默认音源 CCNET-quiet"
+            if (libraryState.value.activeSourceMode == ActiveSourceMode.LX_AGGREGATE) {
+                playerController.onAudioSourceChanged(ActiveSourceMode.LX_AGGREGATE, updated)
+            }
+            checkLxHealth(updated, forceRedownload = true)
         }
     }
 

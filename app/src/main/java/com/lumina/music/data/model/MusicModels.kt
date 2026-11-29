@@ -23,7 +23,7 @@ enum class ActiveSourceMode(
     LX_AGGREGATE(
         title = "洛雪多源聚合",
         shortBadge = "洛雪聚合",
-        description = "结合 Huibq/keep-alive 洛雪音源与极速多平台并发解析",
+        description = "优先通过选中的洛雪 (.js) 音源解析全平台曲库，支持多音源自由切换",
     );
 }
 
@@ -64,13 +64,18 @@ data class NeteaseAccountInfo(
 }
 
 @Serializable
-enum class MusicPlatform(val code: String, val displayName: String, val badge: String) {
-    TX("tx", "QQ音乐", "TX"),
-    WY("wy", "网易云", "WY"),
-    KW("kw", "酷我", "KW"),
-    KG("kg", "酷狗", "KG"),
-    MG("mg", "咪咕", "MG"),
-    JOOX("joox", "JOOX", "JX");
+enum class MusicPlatform(
+    val code: String,
+    val displayName: String,
+    val badge: String,
+    val pillName: String,
+) {
+    TX("tx", "QQ音乐", "TX", "QQ"),
+    WY("wy", "网易云", "WY", "网易云"),
+    KW("kw", "酷我", "KW", "酷我"),
+    KG("kg", "酷狗", "KG", "酷狗"),
+    MG("mg", "咪咕", "MG", "咪咕"),
+    JOOX("joox", "JOOX", "JX", "JOOX");
 
     companion object {
         fun fromCode(code: String): MusicPlatform =
@@ -153,25 +158,93 @@ data class ResolvedStream(
 )
 
 @Serializable
+data class LxScriptSource(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val version: String = "v1.0.0",
+    val author: String = "",
+    val homepage: String = "",
+    val scriptUrl: String = "",
+    val fallbackScriptUrl: String = "",
+    val supportedSources: List<String> = listOf("wy", "tx", "kw", "kg", "mg"),
+    val isBuiltInDefault: Boolean = false,
+    val addedAtMs: Long = 0L,
+) {
+    val shortDisplayName: String
+        get() {
+            val clean = name.trim()
+                .removeSuffix("-quiet")
+                .removeSuffix("_lxmusic源")
+                .removeSuffix("音源")
+                .removeSuffix("源")
+                .trim()
+                .ifBlank { name.trim() }
+            return if (clean.length > 10) clean.take(10) else clean
+        }
+}
+
+@Serializable
 data class LxSourceConfig(
-    val name: String = "Huibq 洛雪音源",
-    val author: String = "Huibq",
-    val version: String = "v1.2.0",
-    val scriptUrl: String = DEFAULT_SCRIPT_URL,
-    val apiBaseUrl: String = DEFAULT_API_URL,
-    val apiKey: String = DEFAULT_API_KEY,
-    val customScriptContent: String = "",
+    val sources: List<LxScriptSource> = listOf(defaultCcnetSource()),
+    val activeSourceId: String = DEFAULT_CCNET_ID,
     val enableLxPrimary: Boolean = true,
     val enableSmartBackup: Boolean = true,
     val pauseOnError: Boolean = false,
     val autoRecoverPlayback: Boolean = true,
     val preferredQuality: AudioQuality = AudioQuality.HIGH_320K,
+    // Legacy v2.2.2 fields retained solely for one-time migration (cleared after migration)
+    val name: String = "",
+    val scriptUrl: String = "",
+    val apiBaseUrl: String = "",
+    val apiKey: String = "",
+    val customScriptContent: String = "",
 ) {
+    fun activeSource(): LxScriptSource? =
+        sources.firstOrNull { it.id == activeSourceId } ?: sources.firstOrNull()
+
+    fun sanitized(): LxSourceConfig {
+        val cleaned = sources
+            .filterNot { isLegacyHuibq(it.name, it.scriptUrl, "") }
+            .distinctBy { it.id }
+        val finalSources = cleaned.ifEmpty { listOf(defaultCcnetSource()) }
+        val resolvedActiveId = finalSources.firstOrNull { it.id == activeSourceId }?.id
+            ?: finalSources.first().id
+        return copy(
+            sources = finalSources,
+            activeSourceId = resolvedActiveId,
+            name = "",
+            scriptUrl = "",
+            apiBaseUrl = "",
+            apiKey = "",
+            customScriptContent = "",
+        )
+    }
+
     companion object {
-        const val DEFAULT_SCRIPT_URL =
-            "https://fastly.jsdelivr.net/gh/Huibq/keep-alive/render_api.js"
-        const val DEFAULT_API_URL = "https://lxmusicapi.onrender.com"
-        const val DEFAULT_API_KEY = "share-v3"
+        const val DEFAULT_CCNET_ID = "builtin_ccnet"
+        const val DEFAULT_CCNET_URL =
+            "https://gh-proxy.com/https://raw.githubusercontent.com/chao921125/document/refs/heads/main/Source/lxmusic/CCNET.js"
+        const val DEFAULT_CCNET_FALLBACK_URL =
+            "https://raw.githubusercontent.com/chao921125/document/refs/heads/main/Source/lxmusic/CCNET.js"
+
+        fun defaultCcnetSource(): LxScriptSource = LxScriptSource(
+            id = DEFAULT_CCNET_ID,
+            name = "CCNET-quiet",
+            description = "合并 27 个明文音源，同平台多源自动切换",
+            version = "3.7.0",
+            author = "CCNET",
+            scriptUrl = DEFAULT_CCNET_URL,
+            fallbackScriptUrl = DEFAULT_CCNET_FALLBACK_URL,
+            supportedSources = listOf("wy", "tx", "kw", "kg", "mg"),
+            isBuiltInDefault = true,
+        )
+
+        fun isLegacyHuibq(name: String, scriptUrl: String, apiBaseUrl: String): Boolean {
+            return name.contains("Huibq", ignoreCase = true) ||
+                scriptUrl.contains("Huibq/keep-alive", ignoreCase = true) ||
+                apiBaseUrl.contains("lxmusicapi.onrender.com", ignoreCase = true)
+        }
     }
 }
 

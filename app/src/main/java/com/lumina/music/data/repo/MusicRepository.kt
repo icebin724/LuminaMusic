@@ -57,9 +57,10 @@ class MusicRepository(
     private val streamCache = ConcurrentHashMap<String, CachedStream>()
     private val lyricCache = ConcurrentHashMap<String, List<LyricLine>>()
 
-    // Circuit breaker for unresponsive / suspended LX endpoints so track switches NEVER stall!
+    // Circuit breaker only tracks repeated fatal script initialization failures per source ID
     private val lxConsecutiveFailures = AtomicInteger(0)
     private val lxCooldownUntilMs = AtomicLong(0L)
+    @Volatile private var lxCooldownSourceId: String = ""
 
     // Rotating cursors for genuine brand-new refreshes on "一首就心动" & "潮流私藏歌单"
     private val quickPickCursor = AtomicInteger(0)
@@ -91,6 +92,11 @@ class MusicRepository(
     fun resetLxCircuitBreaker() {
         lxConsecutiveFailures.set(0)
         lxCooldownUntilMs.set(0L)
+        lxCooldownSourceId = ""
+    }
+
+    fun clearAllStreamCache() {
+        streamCache.clear()
     }
 
     // ===================================== SOURCE-ALIGNED HOME FEED =====================================
@@ -638,7 +644,8 @@ class MusicRepository(
         forceFresh: Boolean = false,
         preferBackup: Boolean = false,
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
-        val cacheKey = "${track.id}:${sourceMode.name}:${quality.lxKey}:${neteaseClient.hasLogin()}"
+        val activeLxId = config.activeSourceId
+        val cacheKey = "${track.id}:${sourceMode.name}:$activeLxId:${quality.lxKey}:${neteaseClient.hasLogin()}"
         if (forceFresh) {
             invalidateStreamCache(track.id)
         } else {
@@ -651,17 +658,22 @@ class MusicRepository(
 
         var primaryFailureReason: String? = null
 
-        // When recovering from a dropped primary stream, race backup mirrors first for instant failover!
+        // When recovering from a dropped stream, race backup mirrors first for instant failover!
         if (preferBackup) {
-            val raced = raceBackupSources(track, quality)
+            val raced = raceBackupSources(
+                track = track,
+                quality = quality,
+                allowNeteaseOfficialFallback = sourceMode == ActiveSourceMode.LX_AGGREGATE,
+            )
             if (raced != null) {
                 streamCache[cacheKey] = CachedStream(raced, System.currentTimeMillis())
                 return@withContext Result.success(raced)
             }
         }
 
-        // STEP 1: Official NetEase Direct Fast Path (~150-300ms, ZERO stall!)
-        if (sourceMode == ActiveSourceMode.NETEASE || (track.platform == MusicPlatform.WY && neteaseClient.hasLogin())) {
+        if (sourceMode == ActiveSourceMode.NETEASE) {
+            // ==================== MODE 1: NETEASE OFFICIAL PRIMARY ====================
+            // STEP 1: Official NetEase Direct Fast Path (~150-300ms)
             val wyId = if (track.platform == MusicPlatform.WY) {
                 track.songId
             } else {
@@ -680,61 +692,98 @@ class MusicRepository(
                     primaryFailureReason = if (neteaseClient.hasLogin()) "网易云 VIP/版权受限，尝试解锁" else "未登录网易云或需 VIP"
                 }
             }
-        }
 
-        // STEP 2: LX Primary Source (with automatic circuit breaker so dead Render nodes NEVER stall switching!)
-        val now = System.currentTimeMillis()
-        val shouldTryLx = config.enableLxPrimary &&
-            (sourceMode != ActiveSourceMode.NETEASE || config.enableSmartBackup) &&
-            now >= lxCooldownUntilMs.get()
-
-        if (shouldTryLx) {
-            val lxResult = withTimeoutOrNull(4_500L) {
-                lxEngine.resolveMusicUrl(track, config, quality)
-            }
-            if (lxResult != null && lxResult.isSuccess) {
-                lxConsecutiveFailures.set(0)
-                val stream = lxResult.getOrThrow()
-                streamCache[cacheKey] = CachedStream(stream, System.currentTimeMillis())
-                return@withContext Result.success(stream)
-            } else {
-                val errMsg = lxResult?.exceptionOrNull()?.message ?: "洛雪音源超时"
-                primaryFailureReason = errMsg
-                val fails = lxConsecutiveFailures.incrementAndGet()
-                // Immediately cool down suspended Render endpoints so next track switches in 0ms!
-                if (errMsg.contains("暂停") || errMsg.contains("Suspended", ignoreCase = true) || fails >= 2) {
-                    lxCooldownUntilMs.set(System.currentTimeMillis() + LX_COOLDOWN_MS)
+            // STEP 2: If NetEase Official can't play (copyright/VIP), try active LX source when enabled
+            if (config.enableLxPrimary && config.enableSmartBackup) {
+                val lxRes = tryResolveViaLx(track, config, quality)
+                if (lxRes.isSuccess) {
+                    val stream = lxRes.getOrThrow()
+                    streamCache[cacheKey] = CachedStream(stream, System.currentTimeMillis())
+                    return@withContext Result.success(stream)
                 }
             }
+
+            // STEP 3: Built-in parallel backup race
+            if (config.enableSmartBackup) {
+                val racedStream = raceBackupSources(track, quality, allowNeteaseOfficialFallback = false)
+                if (racedStream != null) {
+                    val enriched = racedStream.copy(diagnosticNote = primaryFailureReason)
+                    streamCache[cacheKey] = CachedStream(enriched, System.currentTimeMillis())
+                    return@withContext Result.success(enriched)
+                }
+            }
+        } else {
+            // ==================== MODE 2: LX CUSTOM SOURCE PRIMARY ====================
+            // Strictly routes through the user's selected LX `.js` source FIRST (never silently bypassed by NetEase login!)
+            if (config.enableLxPrimary) {
+                val lxRes = tryResolveViaLx(track, config, quality)
+                if (lxRes.isSuccess) {
+                    val stream = lxRes.getOrThrow()
+                    streamCache[cacheKey] = CachedStream(stream, System.currentTimeMillis())
+                    return@withContext Result.success(stream)
+                } else {
+                    primaryFailureReason = lxRes.exceptionOrNull()?.message ?: "洛雪音源解析失败"
+                }
+            } else {
+                primaryFailureReason = "洛雪自定义音源开关未开启"
+            }
+
+            if (!config.enableSmartBackup) {
+                return@withContext Result.failure(
+                    IllegalStateException(primaryFailureReason ?: "当前洛雪音源暂不可用，请开启智能备用或切换其他音源")
+                )
+            }
+
+            // STEP 2 (Fallback only): Parallel backup race — if NetEase Official rescues a track, label it clearly as "备用·网易云官方"
+            val racedStream = raceBackupSources(track, quality, allowNeteaseOfficialFallback = true)
+            if (racedStream != null) {
+                val enriched = racedStream.copy(diagnosticNote = primaryFailureReason)
+                streamCache[cacheKey] = CachedStream(enriched, System.currentTimeMillis())
+                return@withContext Result.success(enriched)
+            }
         }
 
-        if (!config.enableSmartBackup && sourceMode != ActiveSourceMode.NETEASE) {
-            return@withContext Result.failure(
-                IllegalStateException(primaryFailureReason ?: "主音源暂不可用，请开启智能备用或切换至网易云官方源")
-            )
-        }
-
-        // STEP 3: Parallel First-Valid-Winner Race (GDStudio WY + GDStudio JOOX + Kuwo + NetEase Direct)
-        // Resolves in < 1 second instead of waiting sequentially!
-        val racedStream = raceBackupSources(track, quality)
-        if (racedStream != null) {
-            val enriched = racedStream.copy(diagnosticNote = primaryFailureReason)
-            streamCache[cacheKey] = CachedStream(enriched, System.currentTimeMillis())
-            return@withContext Result.success(enriched)
-        }
-
-        // Final last resort: if NetEase has a 30s preview clip when everything else fails, better fail cleanly with helpful message
         Result.failure(
             IllegalStateException(
-                primaryFailureReason?.let { "该歌曲受版权限制 ($it)，建议登录网易云 VIP 账号或切换歌曲" }
-                    ?: "该歌曲暂无可播音频流，建议登录网易云账号或在设置中更换洛雪音源"
+                primaryFailureReason?.let { "该歌曲受版权限制 ($it)，建议切换音源或更换歌曲" }
+                    ?: "该歌曲暂无可播音频流，建议在设置中切换其他洛雪音源或登录网易云账号"
             )
         )
+    }
+
+    private suspend fun tryResolveViaLx(
+        track: MusicTrack,
+        config: LxSourceConfig,
+        quality: AudioQuality,
+    ): Result<ResolvedStream> {
+        val activeId = config.activeSourceId
+        val now = System.currentTimeMillis()
+        if (lxCooldownSourceId == activeId && now < lxCooldownUntilMs.get()) {
+            return Result.failure(IllegalStateException("当前洛雪脚本暂不可用，已自动跳过"))
+        }
+
+        val lxResult = withTimeoutOrNull(18_000L) {
+            lxEngine.resolveMusicUrl(track, config, quality)
+        }
+        return if (lxResult != null && lxResult.isSuccess) {
+            lxConsecutiveFailures.set(0)
+            lxResult
+        } else {
+            val errMsg = lxResult?.exceptionOrNull()?.message ?: "洛雪音源响应超时"
+            // Only cool down if the script ITSELF failed to download/initialize fatally (not per-song misses)
+            val isFatalInitError = errMsg.contains("初始化") || errMsg.contains("下载") || errMsg.contains("语法") || errMsg.contains("缺失")
+            if (isFatalInitError && lxConsecutiveFailures.incrementAndGet() >= 2) {
+                lxCooldownSourceId = activeId
+                lxCooldownUntilMs.set(System.currentTimeMillis() + 2 * 60 * 1000L)
+            }
+            Result.failure(IllegalStateException(errMsg))
+        }
     }
 
     private suspend fun raceBackupSources(
         track: MusicTrack,
         quality: AudioQuality,
+        allowNeteaseOfficialFallback: Boolean = true,
     ): ResolvedStream? = withTimeoutOrNull(8_500L) {
         val br = when (quality) {
             AudioQuality.STANDARD_128K -> 128
@@ -777,16 +826,27 @@ class MusicRepository(
                         if (stream != null) winner.trySend(stream)
                     }
                 },
-                // Branch 3: Direct NetEase Official fallback (for non-WY tracks when user is logged in)
+                // Branch 3: Logged-in NetEase Official rescue fallback (explicitly badged as "备用·网易云官方" so LX mode stays unmistakable!)
                 launch {
-                    if (track.platform != MusicPlatform.WY && neteaseClient.hasLogin()) {
-                        val cands = runCatching { searchNetease(query, 4) }.getOrDefault(emptyList())
-                        val wyId = pickBestMatch(cands, cleanTitle, artist)?.songId
+                    if (allowNeteaseOfficialFallback && neteaseClient.hasLogin()) {
+                        val wyId = if (track.platform == MusicPlatform.WY) {
+                            track.songId
+                        } else {
+                            val cands = runCatching { searchNetease(query, 4) }.getOrDefault(emptyList())
+                            pickBestMatch(cands, cleanTitle, artist)?.songId
+                        }
                         if (!wyId.isNullOrBlank()) {
                             val stream = runCatching {
                                 neteaseClient.resolveOfficialPlayUrl(wyId, quality, allowFreeTrial = false)
                             }.getOrNull()
-                            if (stream != null) winner.trySend(stream)
+                            if (stream != null) {
+                                winner.trySend(
+                                    stream.copy(
+                                        sourceLabel = "备用·网易云官方 · ${stream.qualityLabel}",
+                                        isOfficialDirect = false,
+                                    )
+                                )
+                            }
                         }
                     }
                 },
@@ -818,12 +878,10 @@ class MusicRepository(
         }
     }
 
-    suspend fun checkLxHealth(config: LxSourceConfig): LxHealthResult {
-        val result = lxEngine.checkHealth(config)
+    suspend fun checkLxHealth(config: LxSourceConfig, forceRedownload: Boolean = false): LxHealthResult {
+        val result = lxEngine.checkHealth(config, forceRedownload = forceRedownload)
         if (result.isReachable) {
             resetLxCircuitBreaker()
-        } else {
-            lxCooldownUntilMs.set(System.currentTimeMillis() + LX_COOLDOWN_MS)
         }
         return result
     }
@@ -1247,11 +1305,11 @@ class MusicRepository(
                     actualBr >= 300 -> "320K"
                     else -> "${actualBr}K"
                 }
-                val platformTag = if (source == "netease") "WY" else "JOOX"
+                val platformTag = if (source == "netease") "网易云" else "JOOX"
                 ResolvedStream(
                     url = url,
                     qualityLabel = qLabel,
-                    sourceLabel = "极速备用($platformTag) · $qLabel",
+                    sourceLabel = "备用解析($platformTag) · $qLabel",
                     bitrate = actualBr,
                 )
             }
@@ -1277,7 +1335,7 @@ class MusicRepository(
                 ResolvedStream(
                     url = url,
                     qualityLabel = "320K",
-                    sourceLabel = "极速备用(KW) · 320K",
+                    sourceLabel = "备用解析(酷我) · 320K",
                     bitrate = 320,
                 )
             }

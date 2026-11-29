@@ -324,24 +324,31 @@ private fun MainNowPlayingContent(
                 )
             }
 
-            LiquidGlassSurface(
+            Box(
                 modifier = Modifier
-                    .height(34.dp)
-                    .liquidSpringClick(onClick = onOpenSettings),
-                hazeState = hazeState,
-                shape = RoundedCornerShape(17.dp),
-                darkModeOverride = darkGlassMode,
-                elevation = 6.dp,
+                    .weight(1f)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = playback.activeSourceLabel,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = secondaryText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 14.dp),
-                )
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .liquidSpringClick(onClick = onOpenSettings),
+                    hazeState = hazeState,
+                    shape = RoundedCornerShape(17.dp),
+                    darkModeOverride = darkGlassMode,
+                    elevation = 6.dp,
+                ) {
+                    Text(
+                        text = playback.activeSourceLabel,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                    )
+                }
             }
 
             LiquidGlassOrb(
