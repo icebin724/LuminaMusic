@@ -293,4 +293,28 @@ class LuminaUnitTest {
         val hotKeywords = client.fetchHotSearchKeywords(16)
         assertTrue("Expected >= 10 live hot search keywords, got ${hotKeywords.size}", hotKeywords.size >= 10)
     }
+
+    @Test
+    fun neteaseClient_deviceIdentityAndRiskControlErrorFormatting() {
+        val client = NeteaseOfficialClient(httpClient, json)
+        client.configureDeviceIdentity(
+            persistedDeviceId = "aabbccddeeff00112233445566778899",
+            persistedNuid = "00112233445566778899aabbccddeeff",
+            persistedWnmcid = "abcdef.1700000000000.01.0",
+        )
+
+        val riskDialogJson = json.parseToJsonElement(
+            """{"code":405,"data":{"dialog":{"title":"提示","subtitle":"为了安全使用，请切换设备尝试"}}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val riskFormatted = client.formatNeteaseWriteError(riskDialogJson, "发表评论失败")
+        assertTrue("Expected risk control explanation, got: $riskFormatted", riskFormatted.contains("风控"))
+        assertTrue("Expected server detail preserved, got: $riskFormatted", riskFormatted.contains("为了安全使用"))
+
+        val cheatingJson = json.parseToJsonElement("""{"code":-460,"msg":"Cheating"}""") as kotlinx.serialization.json.JsonObject
+        val cheatingFormatted = client.formatNeteaseWriteError(cheatingJson, "点赞操作失败")
+        assertTrue("Expected risk control explanation for -460, got: $cheatingFormatted", cheatingFormatted.contains("风控"))
+
+        val normalJson = json.parseToJsonElement("""{"code":400,"msg":"评论内容不能为空"}""") as kotlinx.serialization.json.JsonObject
+        assertEquals("评论内容不能为空", client.formatNeteaseWriteError(normalJson, "发表评论失败"))
+    }
 }

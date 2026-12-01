@@ -92,6 +92,7 @@ import com.lumina.music.ui.SearchUiState
 import com.lumina.music.ui.components.AlbumCoverImage
 import com.lumina.music.ui.components.LiquidGlassOrb
 import com.lumina.music.ui.components.LiquidGlassSurface
+import com.lumina.music.ui.components.blockTouchThrough
 import com.lumina.music.ui.components.liquidSpringClick
 import com.lumina.music.ui.components.luminaCardSurface
 import com.lumina.music.ui.theme.LocalLuminaColors
@@ -132,6 +133,7 @@ fun SearchScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .background(colors.canvas)
             .statusBarsPadding(),
     ) {
@@ -476,6 +478,7 @@ fun PlaylistDetailScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .background(colors.canvas),
         contentPadding = PaddingValues(bottom = 124.dp),
     ) {
@@ -937,6 +940,7 @@ fun SettingsScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .background(colors.canvas),
         contentPadding = PaddingValues(bottom = 124.dp),
     ) {

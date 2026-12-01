@@ -58,6 +58,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.lumina.music.ui.NeteaseQrUiState
 import com.lumina.music.ui.components.LiquidGlassOrb
+import com.lumina.music.ui.components.blockTouchThrough
 import com.lumina.music.ui.components.liquidSpringClick
 import com.lumina.music.ui.components.luminaCardSurface
 import com.lumina.music.ui.theme.LocalLuminaColors
@@ -91,6 +92,7 @@ fun NeteaseLoginScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .background(colors.canvas)
             .statusBarsPadding()
             .navigationBarsPadding(),
@@ -320,6 +322,7 @@ private fun WebViewNeteaseLoginTab(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .blockTouchThrough()
                         .background(Color.Black.copy(alpha = 0.35f)),
                     contentAlignment = Alignment.Center,
                 ) {

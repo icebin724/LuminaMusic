@@ -482,7 +482,7 @@ private fun LuminaRootScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 12.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
         ) {
             LiquidGlassSurface(
                 shape = RoundedCornerShape(20.dp),

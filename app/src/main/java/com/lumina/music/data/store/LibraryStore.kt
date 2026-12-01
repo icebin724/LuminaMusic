@@ -13,7 +13,9 @@ import com.lumina.music.data.model.MusicPlaylist
 import com.lumina.music.data.model.MusicTrack
 import com.lumina.music.data.model.NeteaseAccountInfo
 import com.lumina.music.data.model.ThemeMode
+import com.lumina.music.data.netease.NeteaseCrypto
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,6 +57,9 @@ class LibraryStore(
         val ACTIVE_SOURCE_MODE = stringPreferencesKey("active_source_mode")
         val HOME_FEED_SOURCE = stringPreferencesKey("home_feed_source")
         val NETEASE_ACCOUNT = stringPreferencesKey("netease_account_json")
+        val NETEASE_DEVICE_ID = stringPreferencesKey("netease_device_id")
+        val NETEASE_NUID = stringPreferencesKey("netease_nuid")
+        val NETEASE_WNMCID = stringPreferencesKey("netease_wnmcid")
     }
 
     companion object {
@@ -380,6 +385,31 @@ class LibraryStore(
         context.luminaDataStore.edit { prefs ->
             prefs[Keys.HOME_FEED_SOURCE] = source.name
         }
+    }
+
+    suspend fun getOrCreateNeteaseDeviceIdentity(): Triple<String, String, String> {
+        val current = context.luminaDataStore.data.first()
+        val existingDev = current[Keys.NETEASE_DEVICE_ID].orEmpty()
+        val existingNuid = current[Keys.NETEASE_NUID].orEmpty()
+        val existingWnmcid = current[Keys.NETEASE_WNMCID].orEmpty()
+        if (existingDev.isNotBlank() && existingNuid.isNotBlank() && existingWnmcid.isNotBlank()) {
+            return Triple(existingDev, existingNuid, existingWnmcid)
+        }
+        val devId = existingDev.ifBlank { NeteaseCrypto.randomHex(16) }
+        val nuid = existingNuid.ifBlank { NeteaseCrypto.randomHex(32) }
+        val wnmcid = existingWnmcid.ifBlank {
+            val letters = "abcdefghijklmnopqrstuvwxyz"
+            val prefix = buildString(6) {
+                repeat(6) { append(letters[(Math.random() * letters.length).toInt().coerceIn(0, letters.lastIndex)]) }
+            }
+            "$prefix.${System.currentTimeMillis()}.01.0"
+        }
+        context.luminaDataStore.edit { prefs ->
+            prefs[Keys.NETEASE_DEVICE_ID] = devId
+            prefs[Keys.NETEASE_NUID] = nuid
+            prefs[Keys.NETEASE_WNMCID] = wnmcid
+        }
+        return Triple(devId, nuid, wnmcid)
     }
 
     suspend fun saveNeteaseAccount(account: NeteaseAccountInfo) {

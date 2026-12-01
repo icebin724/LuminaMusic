@@ -7,7 +7,7 @@
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-141518?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-FA2D48?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
-[![Release](https://img.shields.io/badge/Release-v2.3.0-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.3.1-FA2D48?style=flat-square)](https://github.com/icebin724/LuminaMusic/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-6E737D?style=flat-square)](LICENSE)
 
 [立即下载 APK](https://github.com/icebin724/LuminaMusic/releases/latest) · [界面预览](#-界面预览) · [核心特性](#-核心特性) · [本地构建](#-本地编译构建)
@@ -98,7 +98,7 @@
 
 ## 📦 下载与安装
 
-前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.3.0.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
+前往项目的 **[Releases 页面](https://github.com/icebin724/LuminaMusic/releases/latest)** 下载最新版本的正式签名安装包 `LuminaMusic-v2.3.1.apk`，直接安装到 Android 8.0 (API 26) 及以上设备即可使用。
 
 > 首次安装未知来源应用时，请在系统提示中允许安装。后续同签名版本可直接覆盖更新，保留本地配置与歌单数据。
 

@@ -53,7 +53,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -67,6 +70,16 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
 import java.io.File
+
+/**
+ * Blocks unconsumed pointer/touch events and accessibility focus traversal on a full-screen
+ * overlay or modal scrim from leaking through to sibling screens rendered underneath in a Box.
+ * Uses the exact same hit-test isolation pattern as Material3 Surface so children inside the
+ * overlay retain 100% normal scrolling, tapping, and text input behavior.
+ */
+fun Modifier.blockTouchThrough(): Modifier = this
+    .semantics(mergeDescendants = false) { isTraversalGroup = true }
+    .pointerInput(Unit) {}
 
 /**
  * Tactile spring compression modifier mimicking iOS 26 Liquid Glass touch physics.

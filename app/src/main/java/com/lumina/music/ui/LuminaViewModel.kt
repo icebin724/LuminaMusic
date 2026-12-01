@@ -65,6 +65,7 @@ data class CommentsUiState(
     val isPosting: Boolean = false,
     val errorMessage: String? = null,
     val replyTarget: SongComment? = null,
+    val postedSuccessSeq: Int = 0,
 )
 
 data class SearchUiState(
@@ -184,6 +185,8 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             libraryStore.removeLegacyStarterPlaylists()
             libraryStore.migrateLegacyLxConfig(app.lxScriptStorage)
+            val (devId, nuid, wnmcid) = libraryStore.getOrCreateNeteaseDeviceIdentity()
+            repository.neteaseClient.configureDeviceIdentity(devId, nuid, wnmcid)
             val initial = libraryStore.snapshotFlow.first()
             if (initial.neteaseAccount.isLoggedIn) {
                 repository.neteaseClient.applyAccount(initial.neteaseAccount)
@@ -701,12 +704,13 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                         latestComments = listOf(displayComment) + cur.latestComments.filterNot { it.commentId == displayComment.commentId },
                         isPosting = false,
                         replyTarget = null,
+                        postedSuccessSeq = cur.postedSuccessSeq + 1,
                     )
                 }
                 showToast(if (replyTo != null) "回复发布成功" else "评论发布成功")
             }.onFailure { err ->
                 _commentsState.update { it.copy(isPosting = false) }
-                showToast(err.message ?: "评论发布失败")
+                showToast(err.message ?: "评论发布失败", durationMs = 3800L)
             }
         }
     }
@@ -748,7 +752,7 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
                         latestComments = it.latestComments.rollback(),
                     )
                 }
-                showToast(err.message ?: "点赞失败")
+                showToast(err.message ?: "点赞失败", durationMs = 3800L)
             }
         }
     }
@@ -1261,10 +1265,10 @@ class LuminaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun showToast(message: String) {
+    fun showToast(message: String, durationMs: Long = 2200L) {
         _toastMessage.value = message
         viewModelScope.launch {
-            delay(2200)
+            delay(durationMs)
             if (_toastMessage.value == message) {
                 _toastMessage.value = null
             }

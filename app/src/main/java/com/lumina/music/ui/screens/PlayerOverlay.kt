@@ -92,6 +92,7 @@ import com.lumina.music.player.PlaybackUiState
 import com.lumina.music.ui.components.AlbumCoverImage
 import com.lumina.music.ui.components.LiquidGlassOrb
 import com.lumina.music.ui.components.LiquidGlassSurface
+import com.lumina.music.ui.components.blockTouchThrough
 import com.lumina.music.ui.components.formatDuration
 import com.lumina.music.ui.components.liquidSpringClick
 import com.lumina.music.ui.theme.LocalLuminaColors
@@ -180,7 +181,11 @@ fun PlayerOverlay(
         LrcParser.findActiveIndex(playback.lyrics, playback.positionMs)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .blockTouchThrough(),
+    ) {
         // Sibling haze source layer: strictly behind controls so hazeEffect never self-references its children
         Box(
             modifier = Modifier
@@ -298,6 +303,7 @@ private fun MainNowPlayingContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 24.dp),
@@ -787,6 +793,7 @@ private fun FullScreenLyricsContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 24.dp),

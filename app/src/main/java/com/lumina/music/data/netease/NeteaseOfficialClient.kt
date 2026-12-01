@@ -68,18 +68,12 @@ class NeteaseOfficialClient(
     baseHttpClient: OkHttpClient,
     private val json: Json,
 ) {
-    private val deviceId: String = NeteaseCrypto.randomHex(16)
-    private val nuid: String = NeteaseCrypto.randomHex(16)
-    private val nmtid: String = NeteaseCrypto.randomHex(16)
+    @Volatile private var deviceId: String = NeteaseCrypto.randomHex(16)
+    @Volatile private var nuid: String = NeteaseCrypto.randomHex(32)
+    @Volatile private var wnmcid: String = buildDefaultWnmcid()
 
     @Volatile
-    private var sessionCookies: MutableMap<String, String> = linkedMapOf(
-        "os" to "pc",
-        "appver" to "8.10.35",
-        "__remember_me" to "true",
-        "_ntes_nuid" to nuid,
-        "NMTID" to nmtid,
-    )
+    private var sessionCookies: MutableMap<String, String> = createBaseCookies()
 
     private val client: OkHttpClient = baseHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -92,36 +86,70 @@ class NeteaseOfficialClient(
         .build()
 
     companion object {
+        private const val PC_OS = "pc"
+        private const val PC_APPVER = "3.1.17.204416"
+        private const val PC_OSVER = "Microsoft-Windows-10-Professional-build-19045-64bit"
+        private const val PC_CHANNEL = "netease"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        private const val EAPI_DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.29.205117"
+
+        private fun buildDefaultWnmcid(): String {
+            val letters = "abcdefghijklmnopqrstuvwxyz"
+            val prefix = buildString(6) {
+                repeat(6) { append(letters[Random.nextInt(letters.length)]) }
+            }
+            return "$prefix.${System.currentTimeMillis()}.01.0"
+        }
+    }
+
+    private fun createBaseCookies(): LinkedHashMap<String, String> = linkedMapOf(
+        "os" to PC_OS,
+        "appver" to PC_APPVER,
+        "osver" to PC_OSVER,
+        "channel" to PC_CHANNEL,
+        "deviceId" to deviceId,
+        "WEVNSM" to "1.0.0",
+        "WNMCID" to wnmcid,
+        "__remember_me" to "true",
+        "_ntes_nuid" to nuid,
+    )
+
+    /**
+     * Installs the app's persisted per-device identity so NetEase sees a consistent client across
+     * restarts instead of a brand-new device fingerprint every launch.
+     */
+    fun configureDeviceIdentity(persistedDeviceId: String, persistedNuid: String, persistedWnmcid: String) {
+        if (persistedDeviceId.isNotBlank()) deviceId = persistedDeviceId
+        if (persistedNuid.isNotBlank()) nuid = persistedNuid
+        if (persistedWnmcid.isNotBlank()) wnmcid = persistedWnmcid
+        val updated = LinkedHashMap(sessionCookies)
+        updated["deviceId"] = deviceId
+        if (updated["_ntes_nuid"].isNullOrBlank()) updated["_ntes_nuid"] = nuid
+        if (updated["WNMCID"].isNullOrBlank()) updated["WNMCID"] = wnmcid
+        sessionCookies = updated
     }
 
     fun applyAccount(account: NeteaseAccountInfo) {
-        val fresh = linkedMapOf(
-            "os" to "pc",
-            "appver" to "8.10.35",
-            "__remember_me" to "true",
-            "_ntes_nuid" to nuid,
-            "NMTID" to nmtid,
-        )
+        val fresh = createBaseCookies()
         if (account.cookieRaw.isNotBlank()) {
             parseCookieString(account.cookieRaw).forEach { (k, v) ->
                 if (k.isNotBlank() && v.isNotBlank()) fresh[k] = v
             }
         }
+        // Normalize legacy mismatched os=pc + android appver=8.10.35 from older app versions
+        if (fresh["os"].equals(PC_OS, ignoreCase = true) && fresh["appver"] == "8.10.35") {
+            fresh["appver"] = PC_APPVER
+        }
+        fresh["deviceId"] = fresh["deviceId"]?.takeIf { it.isNotBlank() } ?: deviceId
         if (account.musicU.isNotBlank()) fresh["MUSIC_U"] = account.musicU
         if (account.csrf.isNotBlank()) fresh["__csrf"] = account.csrf
         sessionCookies = fresh
     }
 
     fun clearSession() {
-        sessionCookies = linkedMapOf(
-            "os" to "pc",
-            "appver" to "8.10.35",
-            "__remember_me" to "true",
-            "_ntes_nuid" to nuid,
-            "NMTID" to nmtid,
-        )
+        sessionCookies = createBaseCookies()
     }
 
     fun hasLogin(): Boolean = !sessionCookies["MUSIC_U"].isNullOrBlank()
@@ -221,8 +249,15 @@ class NeteaseOfficialClient(
                 val merged = linkedMapOf<String, String>()
                 merged.putAll(parsed)
                 merged["MUSIC_U"] = musicU
-                merged.putIfAbsent("os", "pc")
-                merged.putIfAbsent("appver", "8.10.35")
+                merged.putIfAbsent("os", PC_OS)
+                if (merged["os"].equals(PC_OS, ignoreCase = true)) {
+                    merged["appver"] = PC_APPVER
+                } else {
+                    merged.putIfAbsent("appver", PC_APPVER)
+                }
+                merged.putIfAbsent("osver", PC_OSVER)
+                merged.putIfAbsent("channel", PC_CHANNEL)
+                merged.putIfAbsent("deviceId", deviceId)
 
                 val tempAccount = NeteaseAccountInfo(
                     cookieRaw = merged.entries.joinToString("; ") { "${it.key}=${it.value}" },
@@ -700,15 +735,55 @@ class NeteaseOfficialClient(
             if (!hasLogin()) error("请先登录网易云音乐账号后再发表评论")
             val trimmed = content.trim()
             if (trimmed.isEmpty()) error("评论内容不能为空")
-            if (sessionCookies["__csrf"].isNullOrBlank()) preheatCsrf()
+            ensureServerCookies()
 
             val threadId = "R_SO_4_$songId"
-            val path = if (replyCommentId != null && replyCommentId > 0L) {
-                "/weapi/resource/comments/reply"
-            } else {
-                "/weapi/resource/comments/add"
+            val action = if (replyCommentId != null && replyCommentId > 0L) "reply" else "add"
+
+            // 1. Primary path: Native EAPI with persistent deviceId & consistent desktop client headers
+            val eapiPath = "/eapi/resource/comments/$action"
+            var eapiHeader = buildEApiHeaderObject(includeAuth = true)
+            var eapiPayload = buildJsonObject {
+                put("threadId", threadId)
+                put("content", trimmed)
+                if (replyCommentId != null && replyCommentId > 0L) {
+                    put("commentId", replyCommentId)
+                }
+                put("header", eapiHeader)
+            }.toString()
+
+            var eapiRoot = runCatching {
+                json.parseToJsonElement(
+                    postEApi(eapiPath, eapiPayload, includeAuth = true, eapiHeader = eapiHeader)
+                ).jsonObject
+            }.getOrNull()
+
+            if (eapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 301) {
+                preheatCsrf()
+                eapiHeader = buildEApiHeaderObject(includeAuth = true)
+                eapiPayload = buildJsonObject {
+                    put("threadId", threadId)
+                    put("content", trimmed)
+                    if (replyCommentId != null && replyCommentId > 0L) {
+                        put("commentId", replyCommentId)
+                    }
+                    put("header", eapiHeader)
+                }.toString()
+                eapiRoot = runCatching {
+                    json.parseToJsonElement(
+                        postEApi(eapiPath, eapiPayload, includeAuth = true, eapiHeader = eapiHeader)
+                    ).jsonObject
+                }.getOrNull()
             }
-            val payload = buildJsonObject {
+
+            if (eapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 200) {
+                val cmtObj = eapiRoot["comment"] as? JsonObject
+                return@runCatching cmtObj?.let { parseNeteaseComment(it) }
+            }
+
+            // 2. Fallback path: WEAPI (useful when session cookies originated from WebView web login)
+            val weapiPath = "/weapi/resource/comments/$action"
+            val weapiPayload = buildJsonObject {
                 put("threadId", threadId)
                 put("content", trimmed)
                 if (replyCommentId != null && replyCommentId > 0L) {
@@ -716,20 +791,24 @@ class NeteaseOfficialClient(
                 }
             }.toString()
 
-            var raw = postWeApi(path, payload, includeAuth = true)
-            var root = json.parseToJsonElement(raw).jsonObject
-            if (root["code"]?.jsonPrimitive?.intOrNull == 301) {
+            var weapiRoot = runCatching {
+                json.parseToJsonElement(postWeApi(weapiPath, weapiPayload, includeAuth = true)).jsonObject
+            }.getOrNull()
+
+            if (weapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 301) {
                 preheatCsrf()
-                raw = postWeApi(path, payload, includeAuth = true)
-                root = json.parseToJsonElement(raw).jsonObject
+                weapiRoot = runCatching {
+                    json.parseToJsonElement(postWeApi(weapiPath, weapiPayload, includeAuth = true)).jsonObject
+                }.getOrNull()
             }
-            val code = root["code"]?.jsonPrimitive?.intOrNull ?: -1
-            if (code != 200) {
-                val msg = root.str("msg").ifBlank { root.str("message") }
-                error(msg.ifBlank { "发表评论失败 (code=$code)" })
+
+            if (weapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 200) {
+                val cmtObj = weapiRoot["comment"] as? JsonObject
+                return@runCatching cmtObj?.let { parseNeteaseComment(it) }
             }
-            val cmtObj = root["comment"] as? JsonObject
-            cmtObj?.let { parseNeteaseComment(it) }
+
+            val bestErrorRoot = eapiRoot ?: weapiRoot
+            error(formatNeteaseWriteError(bestErrorRoot, "发表评论失败"))
         }
     }
 
@@ -740,27 +819,97 @@ class NeteaseOfficialClient(
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             if (!hasLogin()) error("请先登录网易云音乐账号后再点赞")
-            if (sessionCookies["__csrf"].isNullOrBlank()) preheatCsrf()
+            ensureServerCookies()
 
-            val path = if (like) "/weapi/v1/comment/like" else "/weapi/v1/comment/unlike"
-            val payload = buildJsonObject {
-                put("threadId", "R_SO_4_$songId")
+            val action = if (like) "like" else "unlike"
+            val threadId = "R_SO_4_$songId"
+
+            // 1. Primary path: Native EAPI with persistent deviceId & consistent client headers
+            val eapiPath = "/eapi/v1/comment/$action"
+            var eapiHeader = buildEApiHeaderObject(includeAuth = true)
+            var eapiPayload = buildJsonObject {
+                put("threadId", threadId)
+                put("commentId", commentId)
+                put("header", eapiHeader)
+            }.toString()
+
+            var eapiRoot = runCatching {
+                json.parseToJsonElement(
+                    postEApi(eapiPath, eapiPayload, includeAuth = true, eapiHeader = eapiHeader)
+                ).jsonObject
+            }.getOrNull()
+
+            if (eapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 301) {
+                preheatCsrf()
+                eapiHeader = buildEApiHeaderObject(includeAuth = true)
+                eapiPayload = buildJsonObject {
+                    put("threadId", threadId)
+                    put("commentId", commentId)
+                    put("header", eapiHeader)
+                }.toString()
+                eapiRoot = runCatching {
+                    json.parseToJsonElement(
+                        postEApi(eapiPath, eapiPayload, includeAuth = true, eapiHeader = eapiHeader)
+                    ).jsonObject
+                }.getOrNull()
+            }
+
+            if (eapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 200) {
+                return@runCatching true
+            }
+
+            // 2. Fallback path: WEAPI
+            val weapiPath = "/weapi/v1/comment/$action"
+            val weapiPayload = buildJsonObject {
+                put("threadId", threadId)
                 put("commentId", commentId)
             }.toString()
 
-            var raw = postWeApi(path, payload, includeAuth = true)
-            var root = json.parseToJsonElement(raw).jsonObject
-            if (root["code"]?.jsonPrimitive?.intOrNull == 301) {
+            var weapiRoot = runCatching {
+                json.parseToJsonElement(postWeApi(weapiPath, weapiPayload, includeAuth = true)).jsonObject
+            }.getOrNull()
+
+            if (weapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 301) {
                 preheatCsrf()
-                raw = postWeApi(path, payload, includeAuth = true)
-                root = json.parseToJsonElement(raw).jsonObject
+                weapiRoot = runCatching {
+                    json.parseToJsonElement(postWeApi(weapiPath, weapiPayload, includeAuth = true)).jsonObject
+                }.getOrNull()
             }
-            val code = root["code"]?.jsonPrimitive?.intOrNull ?: -1
-            if (code != 200) {
-                val msg = root.str("msg").ifBlank { root.str("message") }
-                error(msg.ifBlank { "点赞操作失败 (code=$code)" })
+
+            if (weapiRoot?.get("code")?.jsonPrimitive?.intOrNull == 200) {
+                return@runCatching true
             }
-            true
+
+            val bestErrorRoot = eapiRoot ?: weapiRoot
+            error(formatNeteaseWriteError(bestErrorRoot, "点赞操作失败"))
+        }
+    }
+
+    internal fun formatNeteaseWriteError(root: JsonObject?, defaultPrefix: String): String {
+        if (root == null) return "$defaultPrefix，请检查网络连接"
+        val code = root["code"]?.jsonPrimitive?.intOrNull ?: -1
+        val dialogObj = (root["data"] as? JsonObject)?.get("dialog") as? JsonObject
+        val dialogMsg = dialogObj?.str("subtitle")?.ifBlank { dialogObj.str("title") }.orEmpty()
+        val rawMsg = listOf(
+            root.str("msg"),
+            root.str("message"),
+            dialogMsg,
+        ).firstOrNull { it.isNotBlank() }.orEmpty()
+
+        val isRiskControl = code in setOf(-460, -462, 405, 406, 250) ||
+            rawMsg.contains("安全") ||
+            rawMsg.contains("切换设备") ||
+            rawMsg.contains("风控") ||
+            rawMsg.contains("异常") ||
+            rawMsg.contains("Cheating", ignoreCase = true)
+
+        return if (isRiskControl) {
+            val detail = rawMsg.ifBlank { "为了安全使用，请切换设备尝试" }
+            "网易云官方安全风控限制（$detail），可重新网页登录或前往网易云官方 App 操作"
+        } else if (rawMsg.isNotBlank()) {
+            rawMsg
+        } else {
+            "$defaultPrefix (code=$code)"
         }
     }
 
@@ -781,27 +930,35 @@ class NeteaseOfficialClient(
 
         suspend fun attempt(level: String): ResolvedStream? {
             val encodeType = if (level == "lossless") "flac" else "mp3"
+            val eapiHeader = buildEApiHeaderObject(includeAuth = hasLogin())
             val payload = buildJsonObject {
                 put("ids", "[$idLong]")
                 put("level", level)
                 put("encodeType", encodeType)
-                put("header", buildEApiHeaderObject())
+                put("header", eapiHeader)
             }.toString()
 
             var raw = runCatching {
-                postEApi("/eapi/song/enhance/player/url/v1", payload, includeAuth = hasLogin())
+                postEApi("/eapi/song/enhance/player/url/v1", payload, includeAuth = hasLogin(), eapiHeader = eapiHeader)
             }.getOrElse {
                 // Retry with HTTP/1.1 on transient HTTP/2 stream resets (NeriPlayer pattern)
                 runCatching {
-                    postEApi("/eapi/song/enhance/player/url/v1", payload, includeAuth = hasLogin(), forceHttp1 = true)
+                    postEApi("/eapi/song/enhance/player/url/v1", payload, includeAuth = hasLogin(), forceHttp1 = true, eapiHeader = eapiHeader)
                 }.getOrNull()
             } ?: return null
 
             var root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
             if (root["code"]?.jsonPrimitive?.intOrNull == 301 && hasLogin()) {
                 preheatCsrf()
+                val retryHeader = buildEApiHeaderObject(includeAuth = true)
+                val retryPayload = buildJsonObject {
+                    put("ids", "[$idLong]")
+                    put("level", level)
+                    put("encodeType", encodeType)
+                    put("header", retryHeader)
+                }.toString()
                 raw = runCatching {
-                    postEApi("/eapi/song/enhance/player/url/v1", payload, includeAuth = true)
+                    postEApi("/eapi/song/enhance/player/url/v1", retryPayload, includeAuth = true, eapiHeader = retryHeader)
                 }.getOrNull() ?: return null
                 root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
             }
@@ -851,6 +1008,12 @@ class NeteaseOfficialClient(
 
     // ===================================== HTTP & CRYPTO INTERNALS =====================================
 
+    private fun ensureServerCookies() {
+        if (sessionCookies["__csrf"].isNullOrBlank() || sessionCookies["NMTID"].isNullOrBlank()) {
+            preheatCsrf()
+        }
+    }
+
     private fun preheatCsrf() {
         runCatching {
             val req = Request.Builder()
@@ -898,17 +1061,24 @@ class NeteaseOfficialClient(
         jsonPayload: String,
         includeAuth: Boolean,
         forceHttp1: Boolean = false,
+        eapiHeader: JsonObject? = null,
     ): String {
         val encrypted = NeteaseCrypto.eApiEncrypt(path, jsonPayload)
         val form = FormBody.Builder(StandardCharsets.UTF_8)
             .apply { encrypted.forEach { (k, v) -> add(k, v) } }
             .build()
 
+        val cookieHeader = if (eapiHeader != null) {
+            buildEApiCookieHeader(eapiHeader)
+        } else {
+            buildCookieHeader(includeAuth)
+        }
+
         val req = Request.Builder()
             .url("https://interface.music.163.com$path")
-            .header("User-Agent", DESKTOP_UA)
+            .header("User-Agent", EAPI_DESKTOP_UA)
             .header("Referer", "https://music.163.com/")
-            .header("Cookie", buildCookieHeader(includeAuth))
+            .header("Cookie", cookieHeader)
             .post(form)
             .build()
 
@@ -919,25 +1089,41 @@ class NeteaseOfficialClient(
         }
     }
 
-    private fun buildEApiHeaderObject(): JsonObject {
+    private fun buildEApiHeaderObject(includeAuth: Boolean = hasLogin()): JsonObject {
         val nowMs = System.currentTimeMillis()
+        val activeOs = sessionCookies["os"]?.ifBlank { PC_OS } ?: PC_OS
+        val activeAppver = sessionCookies["appver"]?.ifBlank { PC_APPVER } ?: PC_APPVER
+        val activeOsver = sessionCookies["osver"]?.ifBlank { PC_OSVER } ?: PC_OSVER
+        val activeChannel = sessionCookies["channel"]?.ifBlank { PC_CHANNEL } ?: PC_CHANNEL
+        val activeDevId = sessionCookies["deviceId"]?.ifBlank { deviceId } ?: deviceId
+        val realNmtid = sessionCookies["NMTID"].orEmpty()
+
         return buildJsonObject {
-            put("osver", "Microsoft-Windows-10-Professional-build-19045-64bit")
-            put("deviceId", deviceId)
-            put("os", "pc")
-            put("appver", "8.10.35")
+            put("osver", activeOsver)
+            put("deviceId", activeDevId)
+            put("os", activeOs)
+            put("appver", activeAppver)
             put("versioncode", "140")
             put("mobilename", "")
             put("buildver", (nowMs / 1000L).toString())
             put("resolution", "1920x1080")
-            put("__csrf", sessionCookies["__csrf"].orEmpty())
-            put("channel", "netease")
+            put("__csrf", if (includeAuth) sessionCookies["__csrf"].orEmpty() else "")
+            put("channel", activeChannel)
             put("requestId", "${nowMs}_${Random.nextInt(1000, 9999)}")
-            if (hasLogin()) {
+            if (includeAuth && hasLogin()) {
                 put("MUSIC_U", sessionCookies["MUSIC_U"].orEmpty())
+            }
+            if (realNmtid.isNotBlank()) {
+                put("NMTID", realNmtid)
             }
         }
     }
+
+    private fun buildEApiCookieHeader(eapiHeader: JsonObject): String =
+        eapiHeader.entries.joinToString("; ") { (k, v) ->
+            val raw = runCatching { v.jsonPrimitive.content }.getOrDefault("")
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(raw, "UTF-8")}"
+        }
 
     private fun buildCookieHeader(includeAuth: Boolean): String {
         val map = if (includeAuth) {

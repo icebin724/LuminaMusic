@@ -35,6 +35,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,7 @@ import com.lumina.music.data.model.SongComment
 import com.lumina.music.ui.CommentsUiState
 import com.lumina.music.ui.components.AlbumCoverImage
 import com.lumina.music.ui.components.LiquidGlassOrb
+import com.lumina.music.ui.components.blockTouchThrough
 import com.lumina.music.ui.components.formatPlayCount
 import com.lumina.music.ui.components.liquidSpringClick
 import com.lumina.music.ui.theme.LuminaPalette
@@ -82,10 +84,16 @@ fun SongCommentsOverlay(
     val primaryBtnFg = if (darkGlassMode) Color(0xFF0E1015) else Color(0xFFFFFFFF)
 
     var draft by remember(state.track?.id, state.replyTarget?.commentId) { mutableStateOf("") }
+    LaunchedEffect(state.postedSuccessSeq) {
+        if (state.postedSuccessSeq > 0) {
+            draft = ""
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .blockTouchThrough()
             .background(bgCanvas)
             .statusBarsPadding()
             .imePadding(),
@@ -301,6 +309,7 @@ fun SongCommentsOverlay(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .blockTouchThrough()
                 .background(cardBg)
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -369,9 +378,7 @@ fun SongCommentsOverlay(
                             keyboardActions = KeyboardActions(
                                 onSend = {
                                     if (draft.isNotBlank() && !state.isPosting) {
-                                        val toSend = draft
-                                        draft = ""
-                                        onSubmitComment(toSend)
+                                        onSubmitComment(draft)
                                     }
                                 }
                             ),
@@ -386,9 +393,7 @@ fun SongCommentsOverlay(
                             .clip(CircleShape)
                             .background(if (canSend) LuminaPalette.Accent else softBg)
                             .liquidSpringClick(enabled = canSend, pressedScale = 0.88f) {
-                                val toSend = draft
-                                draft = ""
-                                onSubmitComment(toSend)
+                                onSubmitComment(draft)
                             },
                         contentAlignment = Alignment.Center,
                     ) {
